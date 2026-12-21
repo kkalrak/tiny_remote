@@ -68,8 +68,34 @@ sealed class TransferWindow : Form {
         };
         Shown+=delegate {
             timer.Start();
+            Work(delegate {
+                try { wire.PairIfConfigured(peer,client,sending,delegate {
+                    using(var consent=new ManualResetEvent(false)) {
+                        Post(delegate {
+                            Ask("이 PC의 전송을 계속 허용할까요?",
+                                peer+" · 클립보드와 파일을 양방향으로 전송합니다.\n에이전트 요청도 포함하며 내용은 암호화되지 않습니다.",
+                                "허용",delegate { consent.Set(); });
+                        });
+                        while(!consent.WaitOne(100)) if(wire.Closed) return false;
+                        return !wire.Closed;
+                    }
+                }); }
+                catch(Exception e) {
+                    throw new IOException("전송 인증 실패 · 상대 PC의 등록 정보를 확인하세요. " + e.Message,e);
+                }
+                Post(delegate {
+                    wire.Check();
+                    if(wire.Paired) Text+=" · 인증됨";
+                    BeginTransfer(mode,value);
+                });
+            });
+        };
+        FormClosed+=delegate { timer.Dispose(); wire.Stop(); if(!finished && notify!=null) notify(6,0,0); };
+    }
+    void BeginTransfer(string mode,string value) {
             if(sending) {
-                if(client) Ask("메인 PC에서 클립보드를 요청했습니다.","현재 복사한 텍스트, 이미지 또는 파일을 이 PC에서 보냅니다.\n내용과 상대방을 확인하세요.","보내기",StartSend);
+                if(wire.Paired) StartSend();
+                else if(client) Ask("메인 PC에서 클립보드를 요청했습니다.","현재 복사한 텍스트, 이미지 또는 파일을 이 PC에서 보냅니다.\n내용과 상대방을 확인하세요.","보내기",StartSend);
                 else if(mode!=null) {
                     var file=mode=="mcp-file-send";
                     var info=value.Length>0?value:(file?"탐색기에서 복사한 파일":"현재 클립보드의 텍스트 또는 이미지");
@@ -87,14 +113,13 @@ sealed class TransferWindow : Form {
                 if(mode!=null && (mode=="mcp-file-receive")!=(items[0].Kind==0))
                     throw new InvalidDataException("요청한 클립보드 형식과 다릅니다.");
                 Post(delegate {
+                    if(wire.Paired) { StartReceive(); return; }
                     var first=items[0];
                     var names=String.Join(", ",items.Select(i=>i.Name));
                     var info=String.Format("{0}개 · {1:N0} 바이트\n{2}",items.Length,items.Sum(i=>i.Size),names);
                     Ask(first.Kind==0?"파일을 저장하고 클립보드에 복사할까요?":"클립보드를 교체할까요?",info,"받기",StartReceive);
                 });
             });
-        };
-        FormClosed+=delegate { timer.Dispose(); wire.Stop(); if(!finished && notify!=null) notify(6,0,0); };
     }
     void Ask(string heading,string message,string button,Action next) {
         if(notify!=null) notify(1,0,0);

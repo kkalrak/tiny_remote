@@ -111,7 +111,7 @@ impl Session {
                 if reader.set_read_timeout(None).is_err()
                     || replies
                         .status
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                             (old != 0).then_some(state[0])
                         })
                         .is_err()

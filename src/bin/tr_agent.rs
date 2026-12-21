@@ -10,7 +10,7 @@ const GUIDE: &str = r#"Tiny Remote controls this viewer's remote desktop only. S
 Use pointer and press for remote interaction. Example: press {"keys":"ctrl+c"}. The toolbar shortcuts are win, win+r and alt+tab.
 Send Unicode text with clipboard_send {"text":"안녕하세요"}. Omit text to use the viewer PC's clipboard for text or an image. Use file_send with a local path or omit it for files copied in Explorer.
 For reverse transfer copy on the remote PC first, then request clipboard_receive or file_receive. Receiving changes the viewer PC clipboard and does not return private contents to the model.
-People approve transfers in visible dialogs. Do not automate approval. Poll transfer_status with the returned id until phase=completed and active=false. Only then focus the intended app and press ctrl+v if requested. Stop on failed, cancelled or disconnect. Use transfer_cancel with the same id to stop. Never retry a rejected request without permission.
+Mutually paired PCs automatically accept explicitly requested transfers. Otherwise people approve in visible dialogs. Do not automate approval. Poll transfer_status with the returned id until phase=completed and active=false. Only then focus the intended app and press ctrl+v if requested. Stop on failed, cancelled or disconnect. Use transfer_cancel with the same id to stop. Never retry a rejected request without permission.
 Use viewer for panel layout, releasing input or opening the client picker. The user chooses the IP. Check status again after a change."#;
 
 fn tools() -> Value {
@@ -27,12 +27,12 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"x":point,"y":point,"action":{"type":"string","enum":["move","click","double","right","middle","up","down","drag"]},"to_x":point,"to_y":point},"required":["x","y","action"],"additionalProperties":false}},
         {"name":"press","description":"Send a remote key or chord: a-z, 0-9, win, f1-f12, enter, esc, space, tab, backspace, delete, arrows, home, end, insert, pageup, pagedown. Modifiers: ctrl, alt, shift, win. Use ctrl+c or ctrl+v within the remote desktop.",
          "inputSchema":{"type":"object","properties":{"keys":{"type":"string","maxLength":50}},"required":["keys"],"additionalProperties":false}},
-        {"name":"clipboard_send","description":"Request approved text or image transfer to the remote clipboard. Supply Unicode text (up to 1 MiB UTF-8) or omit it to use the viewer PC clipboard. Does not paste. Poll transfer_status.",
+        {"name":"clipboard_send","description":"Request text or image transfer to the remote clipboard. Supply Unicode text (up to 1 MiB UTF-8) or omit it to use the viewer PC clipboard. Does not paste. Poll transfer_status.",
          "inputSchema":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":1048576}},"additionalProperties":false}},
-        {"name":"clipboard_receive","description":"Request remote text or image into the viewer PC clipboard after approval on both PCs. Returns a transfer id, not the contents.","inputSchema":empty},
-        {"name":"file_send","description":"Request approved transfer of one local file by absolute Windows path. Omit path to use files copied in Explorer on the viewer PC. Poll transfer_status before pasting.",
+        {"name":"clipboard_receive","description":"Request remote text or image into the viewer PC clipboard. Returns a transfer id, not the contents.","inputSchema":empty},
+        {"name":"file_send","description":"Request transfer of one local file by absolute Windows path. Omit path to use files copied in Explorer on the viewer PC. Poll transfer_status before pasting.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string","minLength":3,"maxLength":1024}},"additionalProperties":false}},
-        {"name":"file_receive","description":"Request files already copied on the remote PC. Both users approve. Saves to the viewer PC Received folder and clipboard. No remote path access.","inputSchema":empty},
+        {"name":"file_receive","description":"Request files already copied on the remote PC. Saves to the viewer PC Received folder and clipboard. No remote path access.","inputSchema":empty},
         {"name":"transfer_status","description":"Read this viewer's latest agent transfer phase, active flag and current operation progress. Pass id to guard against a different transfer.",
          "inputSchema":{"type":"object","properties":{"id":id},"additionalProperties":false}},
         {"name":"transfer_cancel","description":"Stop the current agent transfer by its id. Resend the same file to resume.",

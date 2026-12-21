@@ -32,6 +32,10 @@ fn stdio_forwards_only_to_its_viewer() {
     let start = Instant::now();
     loop {
         if let Ok((mut socket, _)) = listener.accept() {
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut line = String::new();
             BufReader::new(&socket).read_line(&mut line).unwrap();
             let data: Value = serde_json::from_str(&line).unwrap();

@@ -5,6 +5,9 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.Tasks;
+using System.Security.Cryptography;
 
 // Compiled together with the client using /main:ClientTests. No desktop capture
 // or real input is used. The child process only stands in for the encoder.
@@ -116,8 +119,8 @@ static class ClientTests {
             Until(() => desktop.ActiveHost == null);
             main.Accept();
             main.Claim(1);
-            Check(File.ReadAllText(ClientLog.FileName).Contains("InvalidDataException"), "invalid data log");
         }
+        Check(File.ReadAllText(ClientLog.FileName).Contains("InvalidDataException"), "invalid data log");
         Check(desktop.ActiveHost == null, "release at shutdown");
     }
     static void TwoMainsHandOver() {
@@ -228,7 +231,102 @@ static class ClientTests {
             }
         } finally { Directory.Delete(root,true); }
     }
+    static void SignedTransfers() {
+        using(var viewer=CngKey.Create(CngAlgorithm.ECDsaP256))
+        using(var client=CngKey.Create(CngAlgorithm.ECDsaP256)) {
+            byte[] pin=null;
+            int prompts=0;
+            foreach(string scenario in new[]{"cancel","first","reverse","tamper","changed","direction"}) {
+                TransferChannel a=null,b=null;
+                bool corrupt=false;
+                a=new TransferChannel(1,data=>{
+                    if(corrupt && data.Length==TransferChannel.Chunk) data[0]^=1;
+                    b.Push(data);
+                });
+                b=new TransferChannel(1,data=>a.Push(data));
+                bool send=scenario!="reverse";
+                var task=Task.Run(()=>{
+                    try { b.SignedHandshake(true,scenario=="direction" || !send,new ECDsaCng(client),
+                        viewer.Export(CngKeyBlobFormat.EccPublicBlob),null); }
+                    catch { b.End(); throw; }
+                });
+                try {
+                    a.SignedHandshake(false,send,new ECDsaCng(viewer),
+                        scenario=="changed"?new byte[72]:pin,remote=>{
+                            if(scenario=="cancel") return false;
+                            prompts++;
+                            pin=remote;
+                            return true;
+                        });
+                    task.Wait();
+                } catch {
+                    a.End();
+                    try { task.Wait(); } catch(AggregateException) {}
+                    if(scenario!="cancel" && scenario!="changed" && scenario!="direction") throw;
+                    Check(!a.Paired && !b.Paired,"invalid signed session");
+                    continue;
+                }
+                Check(scenario=="first" || scenario=="reverse" || scenario=="tamper","invalid signed handshake");
+                var dataBlock=new byte[TransferChannel.Chunk];
+                new Random(42).NextBytes(dataBlock);
+                corrupt=scenario=="tamper";
+                var sender=send?a:b;
+                var receiver=send?b:a;
+                for(int i=0;i<16;i++) sender.Send((byte[])dataBlock.Clone());
+                if(corrupt) Expect<System.Security.Authentication.AuthenticationException>(()=>receiver.Read());
+                else {
+                    for(int i=0;i<16;i++) Check(System.Linq.Enumerable.SequenceEqual(dataBlock,receiver.Read()),"signed data");
+                    receiver.Ack(); sender.WaitAck();
+                }
+                a.End(); b.End();
+            }
+            Check(prompts==1,"expected one viewer approval");
+        }
+    }
+    static void PairedTransfers(string viewerId,string clientId) {
+        using(var store=new X509Store(StoreName.My,StoreLocation.CurrentUser)) {
+            store.Open(OpenFlags.ReadOnly);
+            var viewer=store.Certificates.Find(X509FindType.FindByThumbprint,viewerId,false)[0];
+            var client=store.Certificates.Find(X509FindType.FindByThumbprint,clientId,false)[0];
+            foreach(string scenario in new[]{"send","receive","wrong-client","wrong-viewer","direction"}) {
+                TransferChannel a=null,b=null;
+                a=new TransferChannel(1,data=>b.Push(data));
+                b=new TransferChannel(1,data=>a.Push(data));
+                bool send=scenario!="receive";
+                var server=Task.Run(()=>{
+                    try { b.Authenticate(true,scenario=="direction" || !send,client,
+                        scenario=="wrong-viewer"?client.RawData:viewer.RawData); }
+                    catch { b.End(); throw; }
+                });
+                try {
+                    a.Authenticate(false,send,viewer,scenario=="wrong-client"?viewer.RawData:client.RawData);
+                    server.Wait();
+                } catch(Exception e) {
+                    a.End();
+                    try { server.Wait(); } catch(AggregateException) {}
+                    Check(!a.Paired && !b.Paired,scenario+" unexpectedly paired");
+                    if(scenario=="send" || scenario=="receive") throw new Exception(scenario,e);
+                    continue;
+                }
+                Check(scenario=="send" || scenario=="receive","invalid pairing accepted");
+                var source=send?a:b;
+                var dest=send?b:a;
+                var bytes=new byte[2000003];
+                new Random(42).NextBytes(bytes);
+                var task=Task.Run(()=>new Exchange(source,"",delegate{}).Send(new[]{
+                    new TransferItem {Name="test",Kind=1,Data=bytes,Size=bytes.Length}}));
+                var exchange=new Exchange(dest,"",delegate{});
+                var items=exchange.Manifest();
+                exchange.Receive(items);
+                dest.Ack();
+                Check(task.Wait(5000) && System.Linq.Enumerable.SequenceEqual(bytes,items[0].Data),"TLS roundtrip");
+                a.End(); b.End();
+            }
+        }
+        Console.WriteLine("PASS paired transfers, wrong certificates and direction");
+    }
     static int Main(string[] args) {
+        if(args.Length==3 && args[0]=="--pair") { PairedTransfers(args[1],args[2]); return 0; }
         if (args.Length == 1 && args[0] == "--idle") { Thread.Sleep(15000); return 0; }
         if (args.Length == 1 && args[0] == "--host") {
             var child = FakeEncoder("", "", Size.Empty);
@@ -241,6 +339,7 @@ static class ClientTests {
             Test(ValidPackets);
             Test(TransferValidation);
             Test(TransferRoundTrip);
+            Test(SignedTransfers);
             Test(MalformedPackets);
             Test(Settings);
             Test(PrimaryMonitor);

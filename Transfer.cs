@@ -6,6 +6,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -14,7 +17,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 // One bounded, half-duplex exchange per active desktop. No clipboard watcher.
-sealed class TransferChannel {
+sealed partial class TransferChannel {
     public const int Chunk = 32768;
     readonly BlockingCollection<byte[]> inbox = new BlockingCollection<byte[]>(64);
     readonly Action<byte[]> write;
@@ -27,14 +30,129 @@ sealed class TransferChannel {
         catch (InvalidOperationException) {}
     }
     public void Check() { if (Closed) throw new OperationCanceledException(); }
+    SslStream tls;
+    public bool Paired { get; private set; }
+    internal void Authenticate(bool client, bool sending, X509Certificate2 local, byte[] expected) {
+        var transport = new ChannelStream(this);
+        RemoteCertificateValidationCallback validate = delegate(object sender, X509Certificate cert,
+                X509Chain chain, SslPolicyErrors errors) {
+            return Matches(cert, expected);
+        };
+        var secure = new SslStream(transport, true, validate,
+            delegate(object sender,string host,X509CertificateCollection candidates,
+                     X509Certificate remote,string[] issuers) { return local; });
+        try {
+            if(client) secure.AuthenticateAsServer(local,true,SslProtocols.Tls12,false);
+            else secure.AuthenticateAsClient("tinyremote-" + local.Thumbprint,
+                new X509CertificateCollection {local},SslProtocols.Tls12,false);
+            if(!secure.IsMutuallyAuthenticated || !secure.IsEncrypted ||
+                !Matches(secure.RemoteCertificate, expected)) throw new AuthenticationException();
+            // Bind the direction to the authenticated exchange before any clipboard access.
+            if(!client) secure.WriteByte((byte)(sending ? 1 : 2));
+            else if(secure.ReadByte() != (sending ? 2 : 1)) throw new AuthenticationException();
+            if(client) secure.WriteByte(3);
+            else if(secure.ReadByte()!=3) throw new AuthenticationException();
+            Check();
+            transport.TimeoutMs=300000;
+            tls=secure;
+            Paired=true;
+        } catch { secure.Dispose(); throw; }
+    }
+    static bool Matches(X509Certificate cert, byte[] expected) {
+        if(cert==null || !cert.GetRawCertData().SequenceEqual(expected)) return false;
+        using(var parsed=new X509Certificate2(cert))
+            return parsed.NotBefore<=DateTime.Now && DateTime.Now<=parsed.NotAfter;
+    }
+    public void PairIfConfigured(string peer,bool client,bool sending,Func<bool> approve) {
+        System.Net.IPAddress ip;
+        if(!System.Net.IPAddress.TryParse(peer,out ip)) return;
+        string key=@"Software\TinyRemote\Pairing\"+(client?"Client":"Viewer");
+        using(var settings=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(key)) {
+            object pin=settings==null?null:settings.GetValue(ip.ToString());
+            if(pin==null) { TrySigned(ip.ToString(),client,sending,approve); return; }
+            using(var store=new X509Store(StoreName.My,StoreLocation.CurrentUser)) {
+                store.Open(OpenFlags.ReadOnly);
+                var found=store.Certificates.Find(X509FindType.FindByThumbprint,
+                    (string)settings.GetValue("Identity"),false);
+                if(found.Count!=1 || !found[0].HasPrivateKey) throw new AuthenticationException();
+                Authenticate(client,sending,found[0],(byte[])pin);
+            }
+        }
+    }
+    // TLS records and the existing fixed-size transport packets have independent boundaries.
+    sealed class ChannelStream : Stream {
+        readonly TransferChannel owner;
+        byte[] pending=new byte[0];
+        int offset;
+        public int TimeoutMs=15000;
+        public ChannelStream(TransferChannel channel) { owner=channel; }
+        public override int Read(byte[] buffer,int start,int count) {
+            if(count==0) return 0;
+            if(offset==pending.Length) { pending=owner.RawRead(TimeoutMs); offset=0; }
+            int n=Math.Min(count,pending.Length-offset);
+            Buffer.BlockCopy(pending,offset,buffer,start,n);
+            offset+=n;
+            return n;
+        }
+        public override void Write(byte[] buffer,int start,int count) {
+            while(count>0) {
+                owner.Check();
+                int n=Math.Min(Chunk,count);
+                var packet=new byte[n];
+                Buffer.BlockCopy(buffer,start,packet,0,n);
+                owner.write(packet);
+                start+=n; count-=n;
+            }
+        }
+        public override bool CanRead { get { return true; } }
+        public override bool CanWrite { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override void Flush() {}
+        public override long Seek(long value,SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long length) { throw new NotSupportedException(); }
+    }
     public void Send(byte[] data) {
         Check();
         if (data.Length < 1 || data.Length > Chunk) throw new InvalidDataException();
-        write(data);
+        if(signer!=null) {
+            if(!Paired) throw new AuthenticationException();
+            write(Sign(data));
+            write(data);
+            return;
+        }
+        if(tls==null) { write(data); return; }
+        var packet=new byte[data.Length+2];
+        BitConverter.GetBytes((ushort)data.Length).CopyTo(packet,0);
+        data.CopyTo(packet,2);
+        tls.Write(packet,0,packet.Length);
     }
     public byte[] Read() {
+        if(signer!=null) {
+            if(!Paired) throw new AuthenticationException();
+            var signature=Expected(64,300000);
+            var data=RawRead(15000);
+            Verify(signature,data);
+            return data;
+        }
+        if(tls==null) return RawRead(300000);
+        int length=BitConverter.ToUInt16(ReadExact(2),0);
+        if(length<1 || length>Chunk) throw new InvalidDataException();
+        return ReadExact(length);
+    }
+    byte[] ReadExact(int length) {
+        var bytes=new byte[length];
+        for(int pos=0;pos<length;) {
+            int n=tls.Read(bytes,pos,length-pos);
+            if(n==0) throw new EndOfStreamException();
+            pos+=n;
+        }
+        return bytes;
+    }
+    byte[] RawRead(int timeout) {
         byte[] bytes;
-        if (!inbox.TryTake(out bytes, 300000)) {
+        if (!inbox.TryTake(out bytes, timeout)) {
             if (Closed) throw new OperationCanceledException();
             throw new IOException("응답 시간 초과");
         }
@@ -42,6 +160,9 @@ sealed class TransferChannel {
     }
     public void End() {
         Stop();
+        if(tls!=null) tls.Dispose();
+        if(signer!=null) signer.Dispose();
+        if(verifier!=null) verifier.Dispose();
         try { write(new byte[0]); }
         catch (IOException) {} catch (ObjectDisposedException) {}
     }
