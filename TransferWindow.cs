@@ -11,6 +11,9 @@ sealed class TransferWindow : Form {
     readonly TransferChannel wire;
     readonly bool sending, client;
     readonly string[] files;
+    readonly string agentMode, payload;
+    readonly Action<byte,byte,uint> notify;
+    byte phase;
     readonly Label title=new Label(), detail=new Label();
     readonly ProgressBar bar=new ProgressBar();
     readonly Button allow=new Button(), cancel=new Button();
@@ -25,10 +28,12 @@ sealed class TransferWindow : Form {
     readonly Exchange exchange;
     readonly string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"TinyRemote","Received");
 
-    public TransferWindow(TransferChannel channel,bool send,bool remote,string peer,string[] paths) {
+    public TransferWindow(TransferChannel channel,bool send,bool remote,string peer,string[] paths,
+        string mode=null,string value=null,Action<byte,byte,uint> progress=null) {
         wire=channel; sending=send; client=remote; files=paths;
+        agentMode=mode; payload=value; notify=progress;
         exchange=new Exchange(wire,folder,Report);
-        Text="Tiny Remote   ·   "+peer+"   ·   "+(send?"보내기":"받기");
+        Text="Tiny Remote   ·   "+peer+"   ·   "+(send?"보내기":"받기")+(mode==null?"":" · MCP");
         Font=new Font("Malgun Gothic",10);
         ClientSize=new Size(490,205);
         FormBorderStyle=FormBorderStyle.FixedDialog;
@@ -49,11 +54,13 @@ sealed class TransferWindow : Form {
         };
         timer.Tick+=delegate {
             if(finished) { if(clock.ElapsedMilliseconds-started>4500) Close(); return; }
-            if(wire.Closed) { Finish("전송이 취소되었거나 연결이 끊겼습니다.",false); return; }
+            if(wire.Closed) { Finish("전송이 취소되었거나 연결이 끊겼습니다.",false,6); return; }
             if(asking) return;
             lock(gate) {
                 title.Text=label;
                 bar.Value=total==0?0:(int)(done*1000.0/total);
+                if(notify!=null && phase!=0) notify(phase,(byte)(bar.Value/10),
+                    (uint)Math.Min(UInt32.MaxValue,(done-baseline)*1000.0/Math.Max(1,clock.ElapsedMilliseconds-started)));
                 detail.Text=total==0?"상대방의 확인을 기다리고 있습니다.":String.Format("{0:P1}    {1:N2} / {2:N2} MiB    {3:N2} MiB/s",
                     (double)done/total,done/1048576.0,total/1048576.0,
                     (done-baseline)/1048576.0*1000/Math.Max(1,clock.ElapsedMilliseconds-started));
@@ -63,9 +70,22 @@ sealed class TransferWindow : Form {
             timer.Start();
             if(sending) {
                 if(client) Ask("메인 PC에서 클립보드를 요청했습니다.","현재 복사한 텍스트, 이미지 또는 파일을 이 PC에서 보냅니다.\n내용과 상대방을 확인하세요.","보내기",StartSend);
+                else if(mode!=null) {
+                    var file=mode=="mcp-file-send";
+                    var info=value.Length>0?value:(file?"탐색기에서 복사한 파일":"현재 클립보드의 텍스트 또는 이미지");
+                    var preview=new TextBox { ReadOnly=true, Multiline=true, ScrollBars=ScrollBars.Vertical,
+                        Bounds=detail.Bounds, Text=info };
+                    Controls.Add(preview);
+                    detail.Hide();
+                    Ask(file?"에이전트가 파일 전송을 요청했습니다.":"에이전트가 클립보드 전송을 요청했습니다.",info,"보내기",delegate {
+                        preview.Dispose(); detail.Show(); StartSend();
+                    });
+                }
                 else StartSend();
             } else Work(delegate {
                 items=exchange.Manifest();
+                if(mode!=null && (mode=="mcp-file-receive")!=(items[0].Kind==0))
+                    throw new InvalidDataException("요청한 클립보드 형식과 다릅니다.");
                 Post(delegate {
                     var first=items[0];
                     var names=String.Join(", ",items.Select(i=>i.Name));
@@ -74,14 +94,16 @@ sealed class TransferWindow : Form {
                 });
             });
         };
-        FormClosed+=delegate { timer.Dispose(); wire.Stop(); };
+        FormClosed+=delegate { timer.Dispose(); wire.Stop(); if(!finished && notify!=null) notify(6,0,0); };
     }
     void Ask(string heading,string message,string button,Action next) {
+        if(notify!=null) notify(1,0,0);
         asking=true; title.Text=heading; detail.Text=message; accepted=next;
         allow.Text=button; allow.Visible=true; TopMost=true; cancel.Focus();
     }
     void Report(string name,long position,long length) {
         lock(gate) {
+            phase=(byte)(name.StartsWith("준비")?2:name.StartsWith("검증")?4:length==0?1:3);
             if(label!=name || position<done) { baseline=position; started=clock.ElapsedMilliseconds; }
             label=name; done=position; total=length;
         }
@@ -100,7 +122,18 @@ sealed class TransferWindow : Form {
     }
     void StartSend() {
         try {
-            items=TransferItem.Snapshot(files);
+            if(agentMode=="mcp-clipboard-send" && payload.Length>0) {
+                var bytes=TransferItem.Utf8.GetBytes(payload);
+                items=new[]{new TransferItem {Name="텍스트", Kind=1, Data=bytes, Size=bytes.Length}};
+            } else if(agentMode=="mcp-file-send" && payload.Length>0) {
+                items=new[]{TransferItem.FileItem(payload)};
+            } else {
+                if(agentMode!=null && (agentMode=="mcp-file-send")!=Clipboard.ContainsFileDropList())
+                    throw new InvalidDataException("요청한 클립보드 형식과 다릅니다.");
+                items=TransferItem.Snapshot(files);
+                if(agentMode!=null && (agentMode=="mcp-file-send")!=(items[0].Kind==0))
+                    throw new InvalidDataException("클립보드 형식이 변경됐습니다.");
+            }
             Work(delegate {
                 exchange.Send(items);
                 Post(delegate { Finish("상대방 클립보드에 복사했습니다. 대상 창에서 Ctrl+V를 누르세요.",true); });
@@ -121,16 +154,18 @@ sealed class TransferWindow : Form {
             });
         });
     }
-    void Finish(string text,bool ok) {
+    void Finish(string text,bool ok,byte failure=7) {
         if(finished) return;
         finished=true; TopMost=false; allow.Visible=false;
+        if(notify!=null) notify(ok?(byte)5:failure,ok?(byte)100:(byte)0,0);
         title.Text=ok?"전송 완료":"전송 중단";
         detail.Text=text; cancel.Text="닫기"; bar.Value=ok?1000:0;
         started=clock.ElapsedMilliseconds;
         wire.Stop();
     }
-    public static void Run(TransferChannel wire,bool send,bool client,string peer,string[] files) {
-        try { using(var form=new TransferWindow(wire,send,client,peer,files)) Application.Run(form); }
+    public static void Run(TransferChannel wire,bool send,bool client,string peer,string[] files,
+        string mode=null,string value=null,Action<byte,byte,uint> progress=null) {
+        try { using(var form=new TransferWindow(wire,send,client,peer,files,mode,value,progress)) Application.Run(form); }
         finally { wire.End(); }
     }
 }
@@ -141,24 +176,45 @@ static class TransferHost {
     static void Main(string[] args) {
         if(args.Length<2) return;
         Application.EnableVisualStyles();
-        using(var output=new BinaryWriter(Console.OpenStandardOutput())) {
+        using(var output=new BinaryWriter(Console.OpenStandardOutput()))
+        using(var input=new BinaryReader(Console.OpenStandardInput())) {
+            string mode=null,value=null;
+            Action<byte,byte,uint> progress=null;
+            if(args[0].StartsWith("mcp-")) {
+                mode=args[0];
+                try {
+                    int length=input.ReadInt32();
+                    if(length<0 || length>1048576) return;
+                    var data=input.ReadBytes(length);
+                    if(data.Length!=length) return;
+                    value=TransferItem.Utf8.GetString(data);
+                } catch(IOException) {return;}
+                progress=delegate(byte state,byte percent,uint speed) {
+                    try {
+                        lock(output) {
+                            output.Write(UInt16.MaxValue);
+                            output.Write(state); output.Write(percent); output.Write(speed);
+                            output.Flush();
+                        }
+                    } catch(IOException) { }
+                };
+            }
             var channel=new TransferChannel(0,delegate(byte[] data) {
                 lock(output) { output.Write((ushort)data.Length); output.Write(data); output.Flush(); }
             });
             ThreadPool.QueueUserWorkItem(delegate {
                 try {
-                    using(var input=new BinaryReader(Console.OpenStandardInput())) {
-                        while(!channel.Closed) {
+                    while(!channel.Closed) {
                             int n=input.ReadUInt16();
                             if(n==0 || n>TransferChannel.Chunk) break;
                             var data=input.ReadBytes(n);
                             if(data.Length!=n) break;
                             channel.Push(data);
-                        }
                     }
-                } catch(IOException) {} finally { channel.Stop(); }
+                } catch(IOException) {} catch(ObjectDisposedException) {} finally { channel.Stop(); }
             });
-            TransferWindow.Run(channel,args[0]=="send",false,args[1],args.Skip(2).ToArray());
+            TransferWindow.Run(channel,args[0]=="send" || args[0].EndsWith("-send"),false,args[1],
+                args.Skip(2).ToArray(),mode,value,progress);
         }
     }
 }

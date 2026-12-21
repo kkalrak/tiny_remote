@@ -411,6 +411,15 @@ impl Panel {
             ReleaseDC(self.hwnd, dc);
         }
     }
+    pub fn set_width(&mut self, width: i32) {
+        self.hidden = width == 0;
+        if matches!(width, 15 | 30) {
+            self.percent = width;
+            let _ = std::fs::write(self.root.join("width"), width.to_string());
+        }
+        self.dimensions = (0, 0);
+        self.layout();
+    }
     pub fn action(&mut self, id: usize) -> bool {
         match id {
             10..=13 => {

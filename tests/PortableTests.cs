@@ -129,6 +129,29 @@ static class PortableTests {
         if (!p.HasExited) { p.Kill(); p.WaitForExit(3000); }
     }
 
+    static void TestAgentApproval() {
+        var start=new ProcessStartInfo(Path.Combine(Viewer,"tr_transfer.exe"),"mcp-clipboard-send loopback") {
+            UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,
+            WindowStyle=ProcessWindowStyle.Hidden
+        };
+        using(var helper=Process.Start(start)) {
+            try {
+                var test=System.Threading.Tasks.Task.Run(delegate {
+                    var input=new BinaryReader(helper.StandardOutput.BaseStream);
+                    var output=new BinaryWriter(helper.StandardInput.BaseStream);
+                    var data=Encoding.UTF8.GetBytes(new String('한',10000));
+                    output.Write(data.Length); output.Write(data); output.Flush();
+                    Check(input.ReadUInt16()==65535 && input.ReadByte()==1,"Data sent before approval");
+                    Check(input.ReadBytes(5).Length==5,"Short progress event");
+                    output.Write((ushort)0); output.Flush();
+                    Check(input.ReadUInt16()==65535 && input.ReadByte()==6,"Missing cancel event");
+                    Check(input.ReadBytes(5).Length==5 && input.ReadUInt16()==0,"Unexpected clipboard payload");
+                });
+                Check(test.Wait(12000) && helper.WaitForExit(3000) && helper.ExitCode==0,"Agent helper timeout");
+                Console.WriteLine("PASS agent Unicode transfer requires approval and supports cancellation");
+            } finally { if(!helper.HasExited) helper.Kill(); }
+        }
+    }
     static void TestHelper() {
         var source=Path.Combine(Logs,"파일 전송.bin");
         var payload=new byte[1200011];
@@ -368,6 +391,7 @@ static class PortableTests {
         try {
             Check(!Listening(7010) && !Listening(8554), "Test requires unused loopback ports 7010 and 8554");
             Check(File.ReadAllText(Path.Combine(Viewer, "listen-ip.txt")).Trim() == "127.0.0.1", "Non-local configuration");
+            TestAgentApproval();
             TestHelper();
             TestDirect();
             TestRouting();

@@ -31,8 +31,42 @@ struct Link {
     inbox: std::sync::mpsc::SyncSender<Vec<u8>>,
 }
 
+pub struct AgentTransfer {
+    pub mode: &'static str,
+    pub payload: Vec<u8>,
+}
+
+struct Progress {
+    id: u32,
+    phase: &'static str,
+    percent: u8,
+    speed: u32,
+}
+impl Progress {
+    fn terminal(&self) -> bool {
+        matches!(self.phase, "completed" | "cancelled" | "failed")
+    }
+    fn update(&mut self, bytes: [u8; 6]) {
+        if self.terminal() {
+            return;
+        }
+        self.phase = match bytes[0] {
+            1 => "awaiting_approval",
+            2 => "preparing",
+            3 => "transferring",
+            4 => "verifying",
+            5 => "completed",
+            6 => "cancelled",
+            _ => "failed",
+        };
+        self.percent = bytes[1].min(100);
+        self.speed = u32::from_le_bytes(bytes[2..].try_into().unwrap());
+    }
+}
+
 struct Session {
     transfer: Mutex<Option<Link>>,
+    progress: Mutex<Option<Progress>>,
     writer: Mutex<TcpStream>,
     status: AtomicU8,
 }
@@ -45,6 +79,7 @@ impl Session {
         reader.set_read_timeout(Some(Duration::from_secs(5)))?;
         let session = Arc::new(Self {
             transfer: Mutex::new(None),
+            progress: Mutex::new(None),
             writer: Mutex::new(reader.try_clone()?),
             status: AtomicU8::new(Status::Pending as u8),
         });
@@ -178,12 +213,49 @@ impl Input {
         self.peer.as_ref().map_or(Status::Waiting, |s| s.status())
     }
 
+    pub fn transferring(&self) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(|p| p.transfer.lock().unwrap().is_some())
+    }
+
+    pub fn progress(&self, id: Option<u32>, cancel: bool) -> Result<String, &'static str> {
+        let Some(peer) = &self.peer else {
+            return Err("Disconnected");
+        };
+        let slot = peer.transfer.lock().unwrap();
+        let mut progress = peer.progress.lock().unwrap();
+        let Some(p) = progress.as_mut() else {
+            if id.is_some() || cancel {
+                return Err("Unknown transfer");
+            }
+            return Ok(serde_json::json!({"phase":"idle","active":false}).to_string());
+        };
+        if id.is_some_and(|n| n != p.id) {
+            return Err("Unknown transfer");
+        }
+        let active = slot.as_ref().is_some_and(|s| s.id == p.id);
+        if cancel {
+            if id != Some(p.id) || !active || p.terminal() {
+                return Err("No matching active agent transfer");
+            }
+            slot.as_ref()
+                .unwrap()
+                .inbox
+                .try_send(Vec::new())
+                .map_err(|_| "Transfer busy or stopped")?;
+            p.phase = "cancelled";
+        }
+        Ok(serde_json::json!({"id":p.id,"phase":p.phase,"active":active,"percent":p.percent,"bytes_per_second":p.speed}).to_string())
+    }
+
     pub fn transfer(
         &self,
         receive: bool,
         files: &[std::ffi::OsString],
         target: Option<std::net::Ipv4Addr>,
-    ) -> io::Result<()> {
+        agent: Option<AgentTransfer>,
+    ) -> io::Result<u32> {
         use std::process::{Command, Stdio};
         let peer = self
             .peer
@@ -201,7 +273,11 @@ impl Input {
             None => peer.writer.lock().unwrap().peer_addr()?.ip().to_string(),
         };
         let mut child = Command::new(std::env::current_exe()?.with_file_name("tr_transfer.exe"))
-            .arg(if receive { "get" } else { "send" })
+            .arg(
+                agent
+                    .as_ref()
+                    .map_or(if receive { "get" } else { "send" }, |a| a.mode),
+            )
             .arg(addr)
             .args(files)
             .stdin(Stdio::piped())
@@ -211,9 +287,26 @@ impl Input {
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let managed = agent.is_some();
+        if managed {
+            *peer.progress.lock().unwrap() = Some(Progress {
+                id,
+                phase: "awaiting_approval",
+                percent: 0,
+                speed: 0,
+            });
+        }
         *slot = Some(Link { id, inbox: tx });
         drop(slot);
         thread::spawn(move || {
+            if let Some(a) = agent
+                && stdin
+                    .write_all(&(a.payload.len() as u32).to_le_bytes())
+                    .and_then(|_| stdin.write_all(&a.payload))
+                    .is_err()
+            {
+                return;
+            }
             for data in rx {
                 if stdin
                     .write_all(&(data.len() as u16).to_le_bytes())
@@ -225,12 +318,27 @@ impl Input {
             }
         });
         thread::spawn(move || {
+            let mut started = false;
             let mut relay = || -> io::Result<()> {
-                peer.frame(id, if receive { 2 } else { 1 }, &[])?;
+                if !managed || receive {
+                    peer.frame(id, if receive { 2 } else { 1 }, &[])?;
+                    started = true;
+                }
                 loop {
                     let mut size = [0; 2];
                     stdout.read_exact(&mut size)?;
                     let len = u16::from_le_bytes(size) as usize;
+                    // Private helper events never travel on the control socket.
+                    if managed && len == 65535 {
+                        let mut event = [0; 6];
+                        stdout.read_exact(&mut event)?;
+                        if let Some(p) = peer.progress.lock().unwrap().as_mut()
+                            && p.id == id
+                        {
+                            p.update(event);
+                        }
+                        continue;
+                    }
                     if !(1..=32768).contains(&len) {
                         break;
                     }
@@ -245,21 +353,34 @@ impl Input {
                     {
                         break;
                     }
+                    if !started {
+                        peer.frame(id, 1, &[])?;
+                        started = true;
+                    }
                     peer.frame(id, 0, &data)?;
                 }
                 Ok(())
             };
             let _ = relay();
+            if started {
+                let _ = peer.frame(id, 0, &[]);
+            }
             {
                 let mut slot = peer.transfer.lock().unwrap();
+                if managed
+                    && let Some(p) = peer.progress.lock().unwrap().as_mut()
+                    && p.id == id
+                    && !p.terminal()
+                {
+                    p.phase = "failed";
+                }
                 if slot.as_ref().is_some_and(|link| link.id == id) {
                     slot.take();
                 }
             }
-            let _ = peer.frame(id, 0, &[]);
             let _ = child.wait();
         });
-        Ok(())
+        Ok(id)
     }
 
     pub fn poll(&mut self) {
@@ -340,6 +461,42 @@ mod tests {
         ));
         assert_eq!(session.status(), Status::Ready);
         session.close();
+    }
+
+    #[test]
+    fn agent_progress_and_cancel_are_scoped_to_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut input = Input::new(listener).unwrap();
+        input.poll();
+        remote.write_all(&[1]).unwrap();
+        wait(&input, Status::Ready);
+        let peer = input.peer.as_ref().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        *peer.transfer.lock().unwrap() = Some(Link { id: 11, inbox: tx });
+        assert!(input.progress(Some(11), true).is_err());
+        let mut p = Progress {
+            id: 11,
+            phase: "awaiting_approval",
+            percent: 0,
+            speed: 0,
+        };
+        p.update([3, 42, 0, 4, 0, 0]);
+        *peer.progress.lock().unwrap() = Some(p);
+        let report: serde_json::Value =
+            serde_json::from_str(&input.progress(Some(11), false).unwrap()).unwrap();
+        assert_eq!(report["percent"], 42);
+        assert_eq!(report["bytes_per_second"], 1024);
+        assert!(input.progress(None, true).is_err());
+        assert!(input.progress(Some(12), true).is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(
+            input
+                .progress(Some(11), true)
+                .unwrap()
+                .contains("cancelled")
+        );
+        assert!(rx.try_recv().unwrap().is_empty());
     }
 
     #[test]

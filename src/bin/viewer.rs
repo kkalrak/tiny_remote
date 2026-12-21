@@ -64,7 +64,7 @@ fn transfer(
     target: Option<Ipv4Addr>,
 ) {
     input.release();
-    if let Err(e) = input.transfer(receive, files, target) {
+    if let Err(e) = input.transfer(receive, files, target, None) {
         unsafe {
             MessageBoxW(
                 hwnd,
@@ -476,7 +476,27 @@ fn run() -> io::Result<()> {
                         DISPLAY.with_borrow_mut(|d| d.frame = current.clone());
                     }
                     drop(state);
-                    panel.bridge.poll(current.as_deref(), &input);
+                    if let Some(action) =
+                        panel
+                            .bridge
+                            .poll(current.as_deref(), &input, target, portable.is_some())
+                    {
+                        match action {
+                            bridge::ViewerAction::ChooseClient => {
+                                input.release();
+                                if let Some(p) = picker.as_mut() {
+                                    p.show(true);
+                                }
+                            }
+                            bridge::ViewerAction::Panel(width) => panel.set_width(width),
+                            bridge::ViewerAction::Release => {
+                                input.release();
+                                if GetCapture() == hwnd {
+                                    ReleaseCapture();
+                                }
+                            }
+                        }
+                    }
                     if changed {
                         if current.is_none() {
                             input.release();

@@ -23,6 +23,7 @@ fn stdio_forwards_only_to_its_viewer() {
         json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         json!({"method":"notifications/initialized"}),
         json!({"id":2,"method":"tools/list"}),
+        json!({"id":4,"method":"tools/call","params":{"name":"guide"}}),
         json!({"id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}),
     ] {
         writeln!(input, "{request}").unwrap();
@@ -52,8 +53,21 @@ fn stdio_forwards_only_to_its_viewer() {
         .lines()
         .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
         .collect();
-    assert_eq!(responses.len(), 3);
+    assert_eq!(responses.len(), 4);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 4);
-    assert_eq!(responses[2]["result"]["content"][0]["text"], "connected");
+    assert_eq!(
+        responses[1]["result"]["tools"].as_array().unwrap().len(),
+        12
+    );
+    assert_eq!(
+        responses[0]["result"]["instructions"],
+        responses[2]["result"]["content"][0]["text"]
+    );
+    assert!(
+        responses[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("transfer_status")
+    );
+    assert_eq!(responses[3]["result"]["content"][0]["text"], "connected");
 }

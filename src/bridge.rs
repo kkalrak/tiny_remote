@@ -1,17 +1,23 @@
 use super::{
-    input::{Input, Status},
+    input::{AgentTransfer, Input, Status},
     video::Frame,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewerAction {
+    ChooseClient,
+    Panel(i32),
+    Release,
+}
 enum Reply {
     Text(String),
     Image(u16, u16, Vec<u8>),
@@ -49,26 +55,60 @@ impl Bridge {
             requests,
         })
     }
-    pub fn poll(&self, frame: Option<&Frame>, input: &Input) {
+    pub fn poll(
+        &self,
+        frame: Option<&Frame>,
+        input: &Input,
+        target: Option<Ipv4Addr>,
+        portable: bool,
+    ) -> Option<ViewerAction> {
+        let mut action = None;
         if let Ok(req) = self.requests.try_recv() {
             let result = if req.created.elapsed() > Duration::from_secs(1) {
                 Reply::Error("Stale request")
+            } else if req.data["name"] == "viewer" {
+                match viewer_action(&req.data["arguments"], portable, input.transferring()) {
+                    Ok(next) => {
+                        action = Some(next);
+                        Reply::Text(if next==ViewerAction::ChooseClient {"Waiting for the user to select a client in the viewer. Check status before continuing."} else {"Requested"}.into())
+                    }
+                    Err(msg) => Reply::Error(msg),
+                }
             } else {
                 handle(
                     &req.data,
                     frame.filter(|f| f.received.elapsed() < Duration::from_millis(1500)),
                     input,
+                    target,
                 )
             };
             let _ = req.reply.send(result);
         }
+        action
+    }
+}
+fn viewer_action(args: &Value, portable: bool, busy: bool) -> Result<ViewerAction, &'static str> {
+    if args.as_object().is_none_or(|obj| obj.len() != 1) {
+        return Err("Only action is allowed");
+    }
+    match args["action"].as_str() {
+        Some("choose_client") if !portable => Err("Requires a portable viewer"),
+        Some("choose_client") if busy => Err("Transfer active"),
+        Some("choose_client") => Ok(ViewerAction::ChooseClient),
+        Some("panel_15") => Ok(ViewerAction::Panel(15)),
+        Some("panel_30") => Ok(ViewerAction::Panel(30)),
+        Some("panel_hide") => Ok(ViewerAction::Panel(0)),
+        Some("release_input") => Ok(ViewerAction::Release),
+        _ => Err("Unknown viewer action"),
     }
 }
 fn serve(mut s: TcpStream, key: &str, tx: &mpsc::SyncSender<Request>) -> io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut line = String::new();
-    BufReader::new(&s).take(8192).read_line(&mut line)?;
+    BufReader::new(&s)
+        .take(6 * 1024 * 1024 + 8192)
+        .read_line(&mut line)?;
     let data: Value = serde_json::from_str(&line)?;
     if data["token"].as_str() != Some(key) {
         return Ok(());
@@ -114,6 +154,18 @@ fn chord(keys: &str) -> Option<Vec<u16>> {
             }
         } else {
             match key {
+                "win" => 0xe05b,
+                "insert" => 0xe052,
+                "pageup" => 0xe049,
+                "pagedown" => 0xe051,
+                "f11" => 87,
+                "f12" => 88,
+                _ if key.starts_with('f') && key.len() > 1 => {
+                    58 + key[1..]
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|n| (1..=10).contains(n))?
+                }
                 "enter" => 28,
                 "space" => 57,
                 "tab" => 15,
@@ -144,13 +196,63 @@ fn chord(keys: &str) -> Option<Vec<u16>> {
     }
     Some(codes)
 }
-fn handle(req: &Value, frame: Option<&Frame>, input: &Input) -> Reply {
+fn transfer_args(name: &str, args: &Value) -> Result<AgentTransfer, &'static str> {
+    let (mode, key) = match name {
+        "clipboard_send" => ("mcp-clipboard-send", "text"),
+        "clipboard_receive" => ("mcp-clipboard-receive", ""),
+        "file_send" => ("mcp-file-send", "path"),
+        "file_receive" => ("mcp-file-receive", ""),
+        _ => return Err("Unknown transfer"),
+    };
+    if !args.is_null()
+        && !args
+            .as_object()
+            .is_some_and(|m| m.keys().all(|s| !key.is_empty() && s == key))
+    {
+        return Err("Unexpected transfer arguments");
+    }
+    let mut payload = Vec::new();
+    if let Some(value) = args.get(key) {
+        let s = value.as_str().ok_or("Expected a string")?;
+        if s.is_empty() || s.len() > 1024 * 1024 || s.contains('\0') {
+            return Err("Empty or oversized payload");
+        }
+        if key == "path"
+            && (s.len() > 1024
+                || !s.as_bytes()[0].is_ascii_alphabetic()
+                || s.as_bytes().get(1..3) != Some(b":\\")
+                || s[2..].contains(':')
+                || s.chars().any(char::is_control))
+        {
+            return Err("Use an absolute local Windows file path");
+        }
+        payload.extend_from_slice(s.as_bytes());
+    }
+    Ok(AgentTransfer { mode, payload })
+}
+fn handle(req: &Value, frame: Option<&Frame>, input: &Input, target: Option<Ipv4Addr>) -> Reply {
     let name = req["name"].as_str().unwrap_or("");
+    let args = &req["arguments"];
+    if matches!(name, "transfer_status" | "transfer_cancel") {
+        let id = match args.get("id") {
+            Some(v) => match v.as_u64().and_then(|i| u32::try_from(i).ok()) {
+                Some(n) => Some(n),
+                None => return Reply::Error("Invalid transfer id"),
+            },
+            None => None,
+        };
+        return match input.progress(id, name == "transfer_cancel") {
+            Ok(msg) => Reply::Text(msg),
+            Err(e) => Reply::Error(e),
+        };
+    }
     if name == "status" {
         return Reply::Text(format!(
-            "video={} input={:?}",
+            "video={} input={:?} target={} transfer_active={}",
             frame.is_some(),
-            input.status()
+            input.status(),
+            target.map_or_else(|| "direct".into(), |ip| ip.to_string()),
+            input.transferring()
         ));
     }
     let Some(f) = frame else {
@@ -167,8 +269,26 @@ fn handle(req: &Value, frame: Option<&Frame>, input: &Input) -> Reply {
     if input.status() != Status::Ready || input.buttons != 0 {
         return Reply::Error("Control unavailable");
     }
-    let args = &req["arguments"];
+    if input.transferring() {
+        return Reply::Error("Transfer active; wait for the user or check transfer_status");
+    }
     match name {
+        "clipboard_send" | "clipboard_receive" | "file_send" | "file_receive" => {
+            let transfer = match transfer_args(name, args) {
+                Ok(t) => t,
+                Err(e) => return Reply::Error(e),
+            };
+            input.send(3, 0, 0, 0, 0);
+            return match input.transfer(name.ends_with("_receive"), &[], target, Some(transfer)) {
+                Ok(id) => Reply::Text(
+                    json!({"id":id,"phase":"awaiting_approval","next":"transfer_status"})
+                        .to_string(),
+                ),
+                Err(_) => {
+                    Reply::Error("Cannot start transfer. Check connection and tr_transfer.exe.")
+                }
+            };
+        }
         "press" => {
             let Some(keys) = args["keys"].as_str().and_then(chord) else {
                 return Reply::Error("Unsupported chord");
@@ -206,6 +326,25 @@ fn handle(req: &Value, frame: Option<&Frame>, input: &Input) -> Reply {
                 "right" => {
                     send(2, 0);
                     send(0, 0)
+                }
+                "middle" => {
+                    send(4, 0);
+                    send(0, 0)
+                }
+                "drag" => {
+                    let (Some(dx), Some(dy)) = (coordinate("to_x", w), coordinate("to_y", h))
+                    else {
+                        return Reply::Error("Missing or invalid drag destination");
+                    };
+                    send(0, 0);
+                    send(1, 0);
+                    for step in 1..=12 {
+                        let at = |a: u16, b: u16| {
+                            ((u32::from(a) * (12 - step) + u32::from(b) * step) / 12) as u16
+                        };
+                        input.send(1, 1, at(x, dx), at(y, dy), 0);
+                    }
+                    input.send(1, 0, dx, dy, 0);
                 }
                 "up" => send(0, 120),
                 "down" => send(0, -120),
@@ -251,12 +390,28 @@ mod tests {
                 serde_json::from_reader::<_, Value>(conn).ok()
             });
             while !request.is_finished() {
-                bridge.poll(Some(&frame), &input);
+                let _ = bridge.poll(Some(&frame), &input, None, true);
                 thread::sleep(Duration::from_millis(4));
             }
             request.join().unwrap()
         };
         assert!(call("screen", json!({}), false).is_none());
+        let idle = call("transfer_status", json!({}), true).unwrap();
+        assert!(
+            idle["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("idle")
+        );
+        for (name, args) in [
+            ("file_receive", json!({"path":"C:\\secret"})),
+            ("clipboard_send", json!({"text":""})),
+            ("file_send", json!({"path":"relative.txt"})),
+            ("transfer_cancel", json!({"id":123})),
+            ("pointer", json!({"action":"drag","x":0,"y":0})),
+        ] {
+            assert_eq!(call(name, args, true).unwrap()["isError"], true);
+        }
         let pic = call("screen", json!({}), true).unwrap();
         let image = STANDARD
             .decode(pic["content"][1]["data"].as_str().unwrap())
@@ -283,9 +438,43 @@ mod tests {
     }
     #[test]
     fn valid_keys() {
+        assert_eq!(chord("win").unwrap(), [0xe05b]);
+        assert_eq!(chord("win+r").unwrap(), [0xe05b, 19]);
+        assert_eq!(chord("alt+tab").unwrap(), [56, 15]);
+        assert_eq!(chord("ctrl+f12").unwrap(), [29, 88]);
         assert_eq!(chord("Ctrl+Shift+Z").unwrap(), [29, 42, 44]);
         for invalid in ["ctrl+ctrl+a", "xyz", "alt+", "a+b"] {
             assert!(chord(invalid).is_none())
         }
+    }
+    #[test]
+    fn viewer_selection_is_interactive_only() {
+        let pick = json!({"action":"choose_client"});
+        assert_eq!(
+            viewer_action(&pick, true, false),
+            Ok(ViewerAction::ChooseClient)
+        );
+        assert!(viewer_action(&pick, true, true).is_err());
+        assert!(viewer_action(&pick, false, false).is_err());
+        assert!(
+            viewer_action(
+                &json!({"action":"choose_client","ip":"127.0.0.2"}),
+                true,
+                false
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn agent_payload_is_typed_and_bounded() {
+        let text = "한글".repeat(10000);
+        let send = transfer_args("clipboard_send", &json!({"text":text})).unwrap();
+        assert_eq!(send.payload, text.as_bytes());
+        assert!(transfer_args("clipboard_send", &json!({"text":"a".repeat(1048577)})).is_err());
+        assert!(transfer_args("file_receive", &json!({"ip":"127.0.0.2"})).is_err());
+        for path in [r"\\host\file", r"C:\file:extra", "a", "한글"] {
+            assert!(transfer_args("file_send", &json!({"path":path})).is_err());
+        }
+        assert!(transfer_args("file_send", &json!({"path":r"C:\검증\문서.txt"})).is_ok());
     }
 }
