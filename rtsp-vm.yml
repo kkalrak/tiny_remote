@@ -1,0 +1,12 @@
+rtspAddress: 127.0.0.1:8554
+rtspTransports: [udp, tcp]
+rtpAddress: 127.0.0.1:15000
+rtcpAddress: 127.0.0.1:15001
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+paths:
+  screen:
+  "~^screen/[0-9.]+$":

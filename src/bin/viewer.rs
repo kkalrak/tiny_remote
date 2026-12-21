@@ -1,0 +1,599 @@
+#![windows_subsystem = "windows"]
+
+use std::{
+    io,
+    net::{Ipv4Addr, TcpListener},
+    ptr::{null, null_mut},
+    sync::{Arc, Mutex},
+    thread,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+#[path = "../bridge.rs"]
+mod bridge;
+#[path = "../diagnostics.rs"]
+mod diagnostics;
+#[path = "../input.rs"]
+mod input;
+#[path = "../job.rs"]
+mod job;
+#[path = "../media.rs"]
+mod media;
+#[path = "../panel.rs"]
+mod panel;
+#[path = "../render.rs"]
+mod render;
+#[path = "../shell.rs"]
+mod shell;
+#[path = "../style.rs"]
+mod style;
+#[path = "../video.rs"]
+mod video;
+use diagnostics::log;
+use input::{Input, Status};
+use video::{Frame, Video};
+
+#[path = "../ip_router.rs"]
+mod ip_router;
+const BAR: i32 = 36;
+const ACTION: u32 = WM_APP + 1;
+const RELEASE: u32 = WM_APP + 2;
+const CAPTURE_LOST: u32 = WM_APP + 3;
+const CHORDS: &[(&str, &[u16])] = &[
+    ("시작 메뉴", &[0xe05b]),
+    ("실행 (Win+R)", &[0xe05b, 0x13]),
+    ("이전 창 (Alt+Tab)", &[0x38, 0x0f]),
+];
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn viewport(rect: RECT, f: &Frame) -> RECT {
+    let w = rect.right.max(1);
+    let h = (rect.bottom - BAR).max(1);
+    let scale = (w as f64 / f.header.biWidth as f64).min(h as f64 / f.header.biHeight as f64);
+    let dw = (f.header.biWidth as f64 * scale).round().max(1.) as i32;
+    let dh = (f.header.biHeight as f64 * scale).round().max(1.) as i32;
+    let x = (w - dw) / 2;
+    let y = BAR + (h - dh) / 2;
+    RECT {
+        left: x,
+        top: y,
+        right: x + dw,
+        bottom: y + dh,
+    }
+}
+struct Display {
+    frame: Option<Arc<Frame>>,
+}
+thread_local! {static DISPLAY:std::cell::RefCell<Display>=const {std::cell::RefCell::new(Display{frame:None})};}
+
+unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        match msg {
+            WM_DRAWITEM if lp != 0 && wp != 0 => {
+                style::button(&*(lp as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT));
+                1
+            }
+            WM_GETMINMAXINFO if lp != 0 => {
+                (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 860, y: 400 };
+                0
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut r = RECT::default();
+                GetClientRect(hwnd, &mut r);
+
+                DISPLAY.with_borrow(|d| {
+                    if let Some(f) = &d.frame {
+                        let p = viewport(panel::left(r), f);
+                        let saved = SaveDC(dc);
+                        ExcludeClipRect(dc, p.left, p.top, p.right, p.bottom);
+                        style::fill(dc, ps.rcPaint, 0x0b1018);
+                        RestoreDC(dc, saved);
+                        SetStretchBltMode(dc, HALFTONE);
+                        SetBrushOrgEx(dc, 0, 0, null_mut());
+                        let info = BITMAPINFO {
+                            bmiHeader: f.header,
+                            ..Default::default()
+                        };
+                        StretchDIBits(
+                            dc,
+                            p.left,
+                            p.top,
+                            p.right - p.left,
+                            p.bottom - p.top,
+                            0,
+                            0,
+                            f.header.biWidth,
+                            f.header.biHeight,
+                            f.pixels.as_ptr().cast(),
+                            &info,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    } else {
+                        style::fill(dc, ps.rcPaint, 0x0b1018);
+                    }
+                    style::chrome(dc, r, d.frame.is_none());
+                });
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_COMMAND => {
+                PostMessageW(hwnd, ACTION, wp & 0xffff, 0);
+                0
+            }
+            WM_CAPTURECHANGED => {
+                PostMessageW(hwnd, CAPTURE_LOST, 0, 0);
+                0
+            }
+            WM_KILLFOCUS | WM_CANCELMODE => {
+                PostMessageW(hwnd, RELEASE, 0, 0);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn norm(v: i32, lo: i32, hi: i32) -> u16 {
+    let n = (hi - lo - 1).max(1);
+    ((v - lo).clamp(0, n) as u64 * 65535 / n as u64) as u16
+}
+
+fn pointer(hwnd: HWND, msg: &MSG, f: &Frame, input: &mut Input) {
+    let mut pt = POINT {
+        x: msg.lParam as i16 as i32,
+        y: (msg.lParam >> 16) as i16 as i32,
+    };
+    let mut r = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut r);
+        if msg.message == WM_MOUSEWHEEL {
+            ScreenToClient(hwnd, &mut pt);
+        }
+    }
+    let p = viewport(panel::left(r), f);
+    let (mask, down) = match msg.message {
+        WM_LBUTTONDOWN => (1, true),
+        WM_RBUTTONDOWN => (2, true),
+        WM_MBUTTONDOWN => (4, true),
+        WM_LBUTTONUP => (1, false),
+        WM_RBUTTONUP => (2, false),
+        WM_MBUTTONUP => (4, false),
+        _ => (0, false),
+    };
+    if (pt.x < p.left || pt.x >= p.right || pt.y < p.top || pt.y >= p.bottom)
+        && (input.buttons == 0 || down)
+    {
+        return;
+    }
+    if down {
+        unsafe {
+            SetFocus(hwnd);
+            SetCapture(hwnd);
+        }
+        input.buttons |= mask;
+    } else if mask != 0 {
+        input.buttons &= !mask;
+        if input.buttons == 0 {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+    }
+    let wheel = if msg.message == WM_MOUSEWHEEL {
+        (msg.wParam >> 16) as i16
+    } else {
+        0
+    };
+    input.send(
+        1,
+        input.buttons,
+        norm(pt.x, p.left, p.right),
+        norm(pt.y, p.top, p.bottom),
+        wheel,
+    );
+}
+
+#[derive(Default)]
+struct Options {
+    target: Option<Ipv4Addr>,
+    bind: Option<String>,
+    stream: Option<String>,
+    max_width: Option<u32>,
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = String>) -> io::Result<Self> {
+        let mut opts = Self::default();
+        while let Some(key) = args.next() {
+            let value = args
+                .next()
+                .ok_or_else(|| io::Error::other(format!("Missing value for {key}")))?;
+            match key.as_str() {
+                "--client-ip" => opts.target = Some(value.parse().map_err(io::Error::other)?),
+                "--listen" => opts.bind = Some(value),
+                "--stream" => opts.stream = Some(value),
+                "--max-width" => {
+                    opts.max_width = Some(
+                        value
+                            .parse()
+                            .ok()
+                            .filter(|n| (320..=8192).contains(n))
+                            .ok_or_else(|| io::Error::other("--max-width must be 320..8192"))?,
+                    )
+                }
+                _ => return Err(io::Error::other(format!("Unknown option: {key}"))),
+            }
+        }
+        Ok(opts)
+    }
+}
+
+fn portable_ip(s: &str) -> io::Result<Ipv4Addr> {
+    s.trim_start_matches('\u{feff}')
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::other("Invalid IPv4 address in listen-ip.txt"))
+}
+
+fn run() -> io::Result<()> {
+    let Options {
+        target,
+        bind,
+        stream,
+        max_width,
+    } = Options::parse(std::env::args().skip(1))?;
+    diagnostics::init(target);
+    let dir = std::env::current_exe()?.parent().unwrap().to_owned();
+    let mut ffmpeg = dir.join("ffmpeg.exe");
+    let config = dir.join("listen-ip.txt");
+    let (listener, url, service) = if config.try_exists()? {
+        if bind.is_some() || stream.is_some() {
+            return Err(io::Error::other(
+                "--listen and --stream require external mode (no listen-ip.txt)",
+            ));
+        }
+        let ip = portable_ip(&std::fs::read_to_string(config)?)?;
+        for name in ["ffmpeg.exe", "mediamtx.exe", "mediamtx.yml"] {
+            if !dir.join(name).is_file() {
+                return Err(io::Error::other(format!("Missing {name} beside viewer")));
+            }
+        }
+        let read_ip = if ip.is_unspecified() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            ip
+        };
+        let (listener, path) = if let Some(target) = target {
+            (
+                TcpListener::bind(ip_router::endpoint(target))?,
+                format!("screen/{target}"),
+            )
+        } else {
+            (TcpListener::bind((ip, 7010))?, "screen".to_owned())
+        };
+        (
+            listener,
+            format!("rtsp://{read_ip}:8554/{path}"),
+            media::Service::start(dir, ip, target.is_some()),
+        )
+    } else {
+        if target.is_some() {
+            return Err(io::Error::other(
+                "--client-ip requires portable viewer config",
+            ));
+        }
+        if !ffmpeg.is_file() {
+            ffmpeg = "ffmpeg".into();
+        }
+        let addr = bind.as_deref().unwrap_or("127.0.0.1:7010");
+        (
+            TcpListener::bind(addr)?,
+            stream.unwrap_or_else(|| "rtsp://127.0.0.1:8554/screen".into()),
+            media::Service::default(),
+        )
+    };
+    log(format!(
+        "Viewer listening on {}, max width {max_width:?}",
+        listener.local_addr()?
+    ));
+    let mut input = Input::new(listener)?;
+    let video = Arc::new(Mutex::new(Video::default()));
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = wide("TinyRemoteRustViewer");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(window),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            style: CS_HREDRAW | CS_VREDRAW,
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("Tiny Remote").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1280.min(GetSystemMetrics(SM_CXSCREEN)),
+            800.min(GetSystemMetrics(SM_CYSCREEN) - 50),
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        for (i, (name, _)) in CHORDS.iter().enumerate() {
+            let btn = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(name).as_ptr(),
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
+                6 + i as i32 * 140,
+                4,
+                134,
+                28,
+                hwnd,
+                (i + 1) as _,
+                instance,
+                null(),
+            );
+            if btn.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let mut panel = panel::Panel::new(
+            hwnd,
+            instance,
+            target
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "direct".into()),
+        )?;
+        ShowWindow(hwnd, SW_SHOW);
+        if SetTimer(hwnd, 1, 15, None) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let worker = {
+            let v = video.clone();
+            thread::spawn(move || video::decode(v, url, ffmpeg, max_width))
+        };
+        let mut status = None;
+        let mut current: Option<Arc<Frame>> = None;
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if panel.key(&msg) {
+                continue;
+            }
+            match msg.message {
+                WM_TIMER if msg.hwnd == hwnd => {
+                    input.poll();
+                    panel.tick();
+                    let control = input.status();
+                    // Keep the frame handoff under the same lock as publication.
+                    let mut state = video.lock().unwrap();
+                    if !state.input_ready && control == Status::Ready && state.latest().is_none() {
+                        worker.thread().unpark();
+                    }
+                    state.input_ready = control == Status::Ready;
+                    let next = state.latest();
+                    let retrying = state.retrying;
+                    let changed = match (&current, &next) {
+                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if changed {
+                        current = next;
+                        DISPLAY.with_borrow_mut(|d| d.frame = current.clone());
+                    }
+                    drop(state);
+                    panel.bridge.poll(current.as_deref(), &input);
+                    if changed {
+                        if current.is_none() {
+                            input.release();
+                        }
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    if (current.is_none() || control != Status::Ready) && GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                    let flags = (current.is_some(), control, retrying, service.failed());
+                    if status != Some(flags) {
+                        let picture = if flags.3 {
+                            "서버 오류 · 재시도 중"
+                        } else if current.is_some() {
+                            "연결"
+                        } else if retrying {
+                            "재연결 대기"
+                        } else {
+                            "대기"
+                        };
+                        let control_label = match control {
+                            Status::Waiting => "대기",
+                            Status::Pending => "확인 중",
+                            Status::Busy => "다른 메인 PC에서 사용 중",
+                            Status::Ready => "연결",
+                        };
+                        SetWindowTextW(
+                            hwnd,
+                            wide(&format!(
+                                "Tiny Remote {} | 영상 {picture} | 입력 {control_label}",
+                                target.map(|ip| ip.to_string()).unwrap_or_default(),
+                            ))
+                            .as_ptr(),
+                        );
+                        status = Some(flags);
+                    }
+                }
+                ACTION if msg.hwnd == hwnd => {
+                    input.release();
+                    if panel.action(msg.wParam) {
+                        continue;
+                    }
+                    if current.is_some()
+                        && let Some((_, keys)) = CHORDS.get(msg.wParam.wrapping_sub(1))
+                    {
+                        for &k in *keys {
+                            input.send(2, 1, k, 0, 0);
+                        }
+                        for &k in keys.iter().rev() {
+                            input.send(2, 0, k, 0, 0);
+                        }
+                    }
+                    SetFocus(hwnd);
+                }
+                RELEASE => {
+                    input.release();
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                }
+                CAPTURE_LOST if input.buttons != 0 => input.release(),
+                WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+                    if msg.hwnd == hwnd && current.is_some() && input.status() == Status::Ready =>
+                {
+                    let scan = ((msg.lParam >> 16) & 0xff) as u16
+                        | if msg.lParam & (1 << 24) != 0 {
+                            0xe000
+                        } else {
+                            0
+                        };
+                    if (1..128).contains(&(scan & 0xff)) {
+                        input.send(
+                            2,
+                            u8::from(matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)),
+                            scan,
+                            0,
+                            0,
+                        );
+                    }
+                }
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+                | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL
+                    if msg.hwnd == hwnd && input.status() == Status::Ready && current.is_some() =>
+                {
+                    pointer(hwnd, &msg, current.as_ref().unwrap(), &mut input)
+                }
+                _ => {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        input.release();
+        drop(input);
+        video.lock().unwrap().stop();
+        worker.thread().unpark();
+        if worker.join().is_err() {
+            return Err(io::Error::other("Video worker stopped unexpectedly"));
+        }
+    }
+    log("Viewer stopped");
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        diagnostics::init(None);
+        log(format!("Viewer error: {e}"));
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(&e.to_string()).as_ptr(),
+                wide("Tiny Remote").as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_pointer_clamps_and_reaches_both_edges() {
+        assert_eq!(norm(-1, 10, 21), 0);
+        assert_eq!(norm(15, 10, 21), 32767);
+        assert_eq!(norm(20, 10, 21), 65535);
+        assert_eq!(norm(99, 10, 21), 65535);
+        assert_eq!(norm(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn fits_video_below_toolbar_without_distortion() {
+        let mut frame = Frame::default();
+        frame.header.biWidth = 1920;
+        frame.header.biHeight = 1080;
+        let area = viewport(
+            RECT {
+                right: 800,
+                bottom: 600 + BAR,
+                ..Default::default()
+            },
+            &frame,
+        );
+        assert_eq!(
+            (area.left, area.right, area.top, area.bottom),
+            (0, 800, BAR + 75, BAR + 525)
+        );
+    }
+
+    #[test]
+    fn terminal_area_excluded_from_remote_pointer_and_video() {
+        let rect = RECT {
+            right: 1200,
+            bottom: 740,
+            ..Default::default()
+        };
+        for (width, right) in [(360, 840), (180, 1020), (0, 1200)] {
+            panel::reserve(width);
+            let area = panel::left(rect);
+            assert_eq!(area.right, right);
+            let mut f = Frame::default();
+            f.header.biWidth = 1920;
+            f.header.biHeight = 1080;
+            assert_eq!(viewport(area, &f).right, right);
+        }
+    }
+
+    #[test]
+    fn options_and_bom_config() {
+        let parse = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
+        assert_eq!(parse("--max-width 1280").unwrap().max_width, Some(1280));
+        for bad in [
+            "--max-width 0",
+            "--max-width 9000",
+            "--client-ip abc",
+            "--listen",
+            "--oops 1",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        assert_eq!(
+            portable_ip("\u{feff}127.0.0.1\r\n").unwrap(),
+            Ipv4Addr::LOCALHOST
+        );
+        assert!(portable_ip("bad address").is_err());
+    }
+}

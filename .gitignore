@@ -1,0 +1,10 @@
+/target
+/tls/
+__pycache__/
+/dist/
+/listen-ip.txt
+/main-pc.txt
+/shortcuts/
+*.log
+.env
+.env.*

@@ -1,0 +1,12 @@
+# Portable viewer. The viewer supplies MTX_RTSPADDRESS from listen-ip.txt.
+logLevel: warn
+rtspAddress: 127.0.0.1:8554
+rtspTransports: [tcp]
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+paths:
+  screen:
+  "~^screen/[0-9.]+$":
