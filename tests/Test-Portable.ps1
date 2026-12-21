@@ -14,7 +14,7 @@ if ($shortcut.TargetPath -ne "$dir\tr_viewer.exe" -or $shortcut.Arguments -ne '-
 }
 Write-Host 'PASS CSV shortcut target and arguments'
 $tests = Join-Path $out 'PortableTests.exe'
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /warnaserror+ /target:exe /main:PortableTests "/out:$tests" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "$root\NetworkClient.cs" "$PSScriptRoot\PortableTests.cs"
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /warnaserror+ /target:exe /main:PortableTests "/out:$tests" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "$root\NetworkClient.cs" "$root\Transfer.cs" "$root\TransferWindow.cs" "$PSScriptRoot\PortableTests.cs"
 if ($LASTEXITCODE) { throw 'Portable test build failed' }
 & $tests
 if ($LASTEXITCODE) { throw 'Portable tests failed' }

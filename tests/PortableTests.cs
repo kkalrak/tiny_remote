@@ -127,6 +127,65 @@ static class PortableTests {
         if (!p.HasExited) { p.Kill(); p.WaitForExit(3000); }
     }
 
+    static void TestHelper() {
+        var source=Path.Combine(Logs,"파일 전송.bin");
+        var payload=new byte[1200011];
+        new Random(7).NextBytes(payload);
+        File.WriteAllBytes(source,payload);
+        var start=new ProcessStartInfo(Path.Combine(Viewer,"tr_transfer.exe"),"send loopback \""+source+"\"") {
+            UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,
+            WindowStyle=ProcessWindowStyle.Hidden
+        };
+        using(var helper=Process.Start(start)) {
+            try {
+                var input=new BinaryReader(helper.StandardOutput.BaseStream);
+                var output=new BinaryWriter(helper.StandardInput.BaseStream);
+                var wire=new TransferChannel(1,delegate(byte[] data) {
+                    output.Write((ushort)data.Length); output.Write(data); output.Flush();
+                });
+                var test=System.Threading.Tasks.Task.Run(delegate {
+                    var receive=new Exchange(wire,Logs,delegate{});
+                    var items=receive.Manifest();
+                    var files=receive.Receive(items);
+                    wire.Ack();
+                    Check(files.Count==1 && System.Linq.Enumerable.SequenceEqual(payload,File.ReadAllBytes(files[0])),"helper payload");
+                });
+                var pump=System.Threading.Tasks.Task.Run(delegate {
+                    try {
+                        while(true) {
+                            int n=input.ReadUInt16();
+                            if(n==0) break;
+                            wire.Push(input.ReadBytes(n));
+                        }
+                    } finally { wire.Stop(); }
+                });
+                Check(test.Wait(12000),"helper exchange timed out");
+                Check(pump.Wait(8000) && helper.WaitForExit(3000) && helper.ExitCode==0,"helper shutdown");
+                Console.WriteLine("PASS packaged transfer helper and file integrity");
+            } finally { if(!helper.HasExited) helper.Kill(); }
+        }
+    }
+    static void TestTransferCancel(Process viewer, NetworkStream socket) {
+        // Simulate a denied reverse request. Never touch the system clipboard.
+        PostMessage(Find(viewer),0x111,new IntPtr(5),IntPtr.Zero);
+        var reader=new BinaryReader(socket);
+        byte[] header;
+        var clock=Stopwatch.StartNew();
+        do {
+            header=reader.ReadBytes(8);
+            Check(clock.ElapsedMilliseconds<9000 && header.Length==8,"Missing transfer request");
+        } while(header[0]==0 || header[0]==3);
+        Check(header[0]==6 && header[1]==2,"Unexpected transfer request");
+        header[1]=0;
+        socket.Write(header,0,header.Length);
+        do {
+            header=reader.ReadBytes(8);
+            Check(clock.ElapsedMilliseconds<14000 && header.Length==8,"No helper shutdown");
+        } while(header[0]==0 || header[0]==3);
+        Check(header[0]==6 && header[1]==0 && BitConverter.ToUInt16(header,2)==0,"Unexpected transfer data");
+        Check(Title(viewer).Contains("입력 연결"),"Transfer cancellation disconnected viewer");
+        Console.WriteLine("PASS transfer cancellation over control session");
+    }
     static void TestDirect() {
         var direct = OpenViewer("--max-width 1280");
         Wait("direct RTSP listener", () => Listening(8554));
@@ -139,6 +198,7 @@ static class PortableTests {
         var pattern = Pattern("screen");
         Wait("1080p decoded at 1280x720", () => Log(Direct).Contains("Video ready 1280x720") && Title(direct).Contains("영상 연결"));
         Measure(direct, 1280, 720);
+        TestTransferCancel(direct,socket);
         string root = Path.Combine(Logs, "panels", "direct");
         Wait("PowerShell prompt", () => File.Exists(Path.Combine(root, "cwd.txt")));
         Check(!Log(Direct).Contains("Direct2D:"), "Renderer initialization failed");
@@ -269,6 +329,7 @@ static class PortableTests {
         try {
             Check(!Listening(7010) && !Listening(8554), "Test requires unused loopback ports 7010 and 8554");
             Check(File.ReadAllText(Path.Combine(Viewer, "listen-ip.txt")).Trim() == "127.0.0.1", "Non-local configuration");
+            TestHelper();
             TestDirect();
             TestRouting();
             TestNativeAndCleanup();

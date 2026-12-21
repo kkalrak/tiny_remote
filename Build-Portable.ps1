@@ -60,8 +60,11 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     cargo build --locked --release --bin viewer --bin tr_agent --target-dir $build
     if ($LASTEXITCODE) { throw 'Rust viewer build failed' }
-    & $csc /nologo /codepage:65001 /warnaserror+ /optimize+ /target:winexe "/out:$build\TinyRemoteClient.exe" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll NetworkClient.cs
+    & $csc /nologo /codepage:65001 /warnaserror+ /optimize+ /target:winexe "/out:$build\TinyRemoteClient.exe" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll NetworkClient.cs Transfer.cs TransferWindow.cs
     if ($LASTEXITCODE) { throw 'C# client build failed' }
+
+    & $csc /nologo /codepage:65001 /warnaserror+ /optimize+ /define:TRANSFER_HOST /target:winexe "/out:$build\tr_transfer.exe" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll Transfer.cs TransferWindow.cs
+    if ($LASTEXITCODE) { throw 'Transfer helper build failed' }
 
     foreach ($folder in @($viewer, $client)) {
         [void][IO.Directory]::CreateDirectory($folder)
@@ -70,6 +73,7 @@ try {
         Copy-Item -LiteralPath 'NETWORK.md' -Destination $folder
     }
     Copy-Item -LiteralPath "$build\release\viewer.exe" -Destination (Join-Path $viewer 'tr_viewer.exe')
+    Copy-Item -LiteralPath "$build\tr_transfer.exe" -Destination $viewer
     Copy-Item -LiteralPath "$build\release\tr_agent.exe" -Destination $viewer
     Copy-Item -LiteralPath $media -Destination (Join-Path $viewer 'mediamtx.exe')
     Copy-PortableLicense $media $viewer 'MediaMTX'
@@ -81,7 +85,7 @@ try {
     if ($Zip) {
         $common = @('ffmpeg.exe','NETWORK.md','FFmpeg-LICENSE.txt')
         $files = @{
-            viewer = $common + @('tr_viewer.exe','tr_agent.exe','mediamtx.exe','MediaMTX-LICENSE.txt','New-ViewerShortcuts.ps1','mediamtx.yml','listen-ip.txt')
+            viewer = $common + @('tr_viewer.exe','tr_transfer.exe','tr_agent.exe','mediamtx.exe','MediaMTX-LICENSE.txt','New-ViewerShortcuts.ps1','mediamtx.yml','listen-ip.txt')
             client = $common + @('TinyRemoteClient.exe','main-pc.txt')
         }
         foreach ($part in @('viewer','client')) {

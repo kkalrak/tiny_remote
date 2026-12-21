@@ -15,7 +15,7 @@ try {
     [void][IO.Directory]::CreateDirectory($testDir)
     $env:TINY_REMOTE_LOG_DIR = Join-Path $testDir 'logs'
     $tests = Join-Path $testDir 'ClientTests.exe'
-    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /warnaserror+ /target:exe /main:ClientTests "/out:$tests" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll NetworkClient.cs tests\ClientTests.cs
+    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /warnaserror+ /target:exe /main:ClientTests "/out:$tests" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll NetworkClient.cs Transfer.cs TransferWindow.cs tests\ClientTests.cs
     if ($LASTEXITCODE) { throw 'C# test build failed' }
     & $tests
     if ($LASTEXITCODE) { throw 'C# tests failed' }

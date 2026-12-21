@@ -7,6 +7,9 @@ use std::{
     sync::{Arc, Mutex},
     thread,
 };
+use windows_sys::Win32::System::DataExchange::{
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -48,7 +51,29 @@ const CHORDS: &[(&str, &[u16])] = &[
     ("시작 메뉴", &[0xe05b]),
     ("실행 (Win+R)", &[0xe05b, 0x13]),
     ("이전 창 (Alt+Tab)", &[0x38, 0x0f]),
+    ("클립보드 보내기", &[]),
+    ("클립보드 받기", &[]),
 ];
+fn transfer(
+    hwnd: HWND,
+    input: &mut Input,
+    receive: bool,
+    files: &[std::ffi::OsString],
+    target: Option<Ipv4Addr>,
+) {
+    input.release();
+    if let Err(e) = input.transfer(receive, files, target) {
+        unsafe {
+            MessageBoxW(
+                hwnd,
+                wide(&e.to_string()).as_ptr(),
+                wide("Tiny Remote").as_ptr(),
+                MB_ICONWARNING,
+            );
+        }
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -369,7 +394,12 @@ fn run() -> io::Result<()> {
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| "direct".into()),
         )?;
+        use windows_sys::Win32::UI::Shell::{
+            DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint,
+        };
+        DragAcceptFiles(hwnd, 1);
         ShowWindow(hwnd, SW_SHOW);
+        let mut clipboard = GetClipboardSequenceNumber();
         if SetTimer(hwnd, 1, 15, None) == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -445,7 +475,47 @@ fn run() -> io::Result<()> {
                         status = Some(flags);
                     }
                 }
+                WM_DROPFILES if msg.hwnd == hwnd => {
+                    use std::os::windows::ffi::OsStringExt;
+                    let h = msg.wParam as _;
+                    let mut point = POINT::default();
+                    let mut rect = RECT::default();
+                    GetClientRect(hwnd, &mut rect);
+                    let n = DragQueryFileW(h, u32::MAX, null_mut(), 0);
+                    let mut paths = Vec::new();
+                    if DragQueryPoint(h, &mut point) != 0
+                        && point.x < panel::left(rect).right
+                        && point.y >= BAR
+                        && current.is_some()
+                    {
+                        if n > 64 {
+                            MessageBoxW(
+                                hwnd,
+                                wide("파일은 한 번에 64개까지 가능합니다.").as_ptr(),
+                                wide("Tiny Remote").as_ptr(),
+                                MB_ICONWARNING,
+                            );
+                        } else {
+                            for i in 0..n {
+                                let mut buf =
+                                    vec![0; DragQueryFileW(h, i, null_mut(), 0) as usize + 1];
+                                let len = DragQueryFileW(h, i, buf.as_mut_ptr(), buf.len() as u32);
+                                paths.push(std::ffi::OsString::from_wide(&buf[..len as usize]));
+                            }
+                        }
+                    }
+                    DragFinish(h);
+                    if !paths.is_empty() {
+                        transfer(hwnd, &mut input, false, &paths, target);
+                    }
+                }
                 ACTION if msg.hwnd == hwnd => {
+                    if matches!(msg.wParam, 4 | 5) {
+                        clipboard = GetClipboardSequenceNumber();
+                        transfer(hwnd, &mut input, msg.wParam == 5, &[], target);
+                        SetFocus(hwnd);
+                        continue;
+                    }
                     input.release();
                     if panel.action(msg.wParam) {
                         continue;
@@ -472,6 +542,25 @@ fn run() -> io::Result<()> {
                 WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
                     if msg.hwnd == hwnd && current.is_some() && input.status() == Status::Ready =>
                 {
+                    if msg.message == WM_KEYDOWN && GetKeyState(VK_CONTROL as i32) < 0 {
+                        let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                        let seq = GetClipboardSequenceNumber();
+                        if msg.wParam == VK_C as usize && !shift {
+                            clipboard = seq;
+                        }
+                        // Preserve ordinary copy/paste within the remote desktop.
+                        const CF_HDROP: u32 = 15;
+                        let new_files =
+                            seq != clipboard && IsClipboardFormatAvailable(CF_HDROP) != 0;
+                        let receive = msg.wParam == VK_C as usize && shift;
+                        if (msg.wParam == VK_V as usize && (shift || new_files)) || receive {
+                            if msg.lParam & (1 << 30) == 0 {
+                                clipboard = seq;
+                                transfer(hwnd, &mut input, receive, &[], target);
+                            }
+                            continue;
+                        }
+                    }
                     let scan = ((msg.lParam >> 16) & 0xff) as u16
                         | if msg.lParam & (1 << 24) != 0 {
                             0xe000

@@ -176,6 +176,11 @@ struct ControlPacket {
             X = BitConverter.ToUInt16(data, 2), Y = BitConverter.ToUInt16(data, 4),
             Wheel = BitConverter.ToInt16(data, 6)
         };
+        if (p.Type == 6) {
+            if (p.Flags > 2 || p.X > TransferChannel.Chunk || (p.Flags != 0 && p.X != 0))
+                throw new InvalidDataException("Invalid transfer frame");
+            return p;
+        }
         if (p.Type > 5 || p.Flags > (p.Type == 1 ? 7 : p.Type == 2 ? 1 : 0) ||
             (p.Type != 1 && p.Wheel != 0) || (p.Type == 2 && p.Y != 0) ||
             ((p.Type == 0 || p.Type == 3 || p.Type == 4) && (p.X != 0 || p.Y != 0)))
@@ -266,7 +271,50 @@ class MainConnection {
                 " (retry in " + delay + "s)");
     }
 
+    TransferChannel transfer;
     void Receive(TcpClient peer) {
+        try { ReceiveLoop(peer); }
+        finally {
+            if (transfer != null) transfer.Stop();
+            transfer = null;
+        }
+    }
+
+    void Transfer(NetworkStream stream, ControlPacket packet) {
+        uint id = (uint)packet.Y | ((uint)(ushort)packet.Wheel << 16);
+        if (packet.Flags == 0) {
+            var payload = new byte[packet.X];
+            int pos = 0;
+            var clock = Stopwatch.StartNew();
+            while (pos < payload.Length) {
+                int n = stream.Read(payload,pos,payload.Length-pos);
+                if (n == 0 || clock.ElapsedMilliseconds > PacketTimeout) throw new IOException("Transfer frame incomplete");
+                pos += n;
+            }
+            if (transfer != null && transfer.Id == id) transfer.Push(payload);
+            return;
+        }
+        if (transfer != null && !transfer.Closed) throw new InvalidDataException("Transfer already active");
+        desktop.ReleaseInput();
+        var channel = new TransferChannel(id, delegate(byte[] payload) {
+            var frame = new byte[8+payload.Length];
+            frame[0] = 6;
+            BitConverter.GetBytes((ushort)payload.Length).CopyTo(frame,2);
+            BitConverter.GetBytes(id).CopyTo(frame,4);
+            payload.CopyTo(frame,8);
+            lock (stream) stream.Write(frame,0,frame.Length);
+        });
+        transfer = channel;
+        var ui = new Thread(new ThreadStart(delegate {
+            try { TransferWindow.Run(channel,packet.Flags == 2,true,Host,new string[0]); }
+            catch (Exception e) { channel.Stop(); ClientLog.Write("Transfer " + e.GetType().Name); }
+        }));
+        ui.IsBackground = true;
+        ui.SetApartmentState(ApartmentState.STA);
+        ui.Start();
+    }
+
+    void ReceiveLoop(TcpClient peer) {
         string path = null;
         int reported = -1;
         var stream = peer.GetStream();
@@ -295,12 +343,14 @@ class MainConnection {
             if (packet.Type == 0 || packet.Type == 5) {
                 int state = desktop.Claim(this, path ?? "screen") ? 1 : 2;
                 if (reported != state) {
-                    stream.WriteByte((byte)state);
+                    if (state != 1 && transfer != null) transfer.Stop();
+                    lock (stream) stream.WriteByte((byte)state);
                     ClientLog.Write(Host + (state == 1 ? " sharing" : " waiting for other main PC"));
                 }
                 reported = state;
             } else if (reported == 1) {
-                desktop.Input(packet);
+                if (packet.Type == 6) Transfer(stream,packet);
+                else if (transfer == null || transfer.Closed) desktop.Input(packet);
             }
         }
     }

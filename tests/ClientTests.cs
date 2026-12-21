@@ -171,6 +171,63 @@ static class ClientTests {
             }
         }
     }
+    static void TransferValidation() {
+        Read(6,2,0,0,1,2,3,4);
+        Expect<InvalidDataException>(()=>Read(6,1,1,0,0,0,0,0));
+        Expect<InvalidDataException>(()=>Read(6,0,1,128,0,0,0,0));
+        foreach(var name in new[]{"..","../x","x:stream","NUL.txt","com1.","a\\x","x\u202Etxt"," LPT1","x."})
+            Expect<InvalidDataException>(()=>TransferItem.ValidateName(name));
+        Expect<InvalidDataException>(()=>new TransferItem {Kind=2,Name="image",Width=9000,Height=9000,Size=4}.Validate());
+        var stopped=new TransferChannel(1,data=>{});
+        stopped.Stop();
+        Expect<OperationCanceledException>(()=>stopped.Read());
+        Expect<OperationCanceledException>(()=>stopped.Ack());
+    }
+    static void TransferRoundTrip() {
+        string root=Path.Combine(Path.GetTempPath(),"TinyRemoteTests-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try {
+            var path=Path.Combine(root,"한글.bin");
+            var bytes=new byte[2000003];
+            new Random(53).NextBytes(bytes);
+            File.WriteAllBytes(path,bytes);
+            var text=TransferItem.Utf8.GetBytes("복사한 문장\nClipboard 한글 ✨");
+            using(var bmp=new Bitmap(7,5)) {
+                bmp.SetPixel(2,3,Color.Red);
+                foreach(var batch in new[]{
+                    new[]{new TransferItem { Name="텍스트", Kind=1, Data=text, Size=text.Length }},
+                    new[]{TransferItem.BitmapItem(bmp)},
+                    new[]{TransferItem.FileItem(path),TransferItem.FileItem(path)}
+                }) {
+                    TransferChannel sender=null, receiver=null;
+                    long offset=-1;
+                    sender=new TransferChannel(1,data=>receiver.Push(data));
+                    receiver=new TransferChannel(1,data=>{
+                        if(data.Length==8 && offset<0) offset=BitConverter.ToInt64(data,0);
+                        sender.Push(data);
+                    });
+                    var a=new Exchange(sender,root,delegate{});
+                    var b=new Exchange(receiver,root,delegate{});
+                    var task=System.Threading.Tasks.Task.Run(()=>a.Send(batch));
+                    var received=b.Manifest();
+                    if(batch.Length==2) {
+                        var interrupted=new TransferChannel(2,delegate{});
+                        interrupted.Push(System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Take(bytes,TransferChannel.Chunk)));
+                        var interruptedReceiver=new Exchange(interrupted,root,delegate { interrupted.Stop(); });
+                        Expect<OperationCanceledException>(()=>interruptedReceiver.Receive(received));
+                    }
+                    var files=b.Receive(received);
+                    receiver.Ack();
+                    Check(task.Wait(5000),"sender timed out");
+                    if(batch.Length==2) {
+                        Check(offset==TransferChannel.Chunk && files.Count==2 && files[0]!=files[1],"resume / duplicate");
+                        foreach(string file in files) Check(System.Linq.Enumerable.SequenceEqual(bytes,File.ReadAllBytes(file)),"file mismatch");
+                    } else if(batch[0].Kind==1) Check(System.Linq.Enumerable.SequenceEqual(text,received[0].Data),"text");
+                    else using(var image=received[0].ToBitmap()) Check(image.GetPixel(2,3).ToArgb()==Color.Red.ToArgb(),"image");
+                }
+            }
+        } finally { Directory.Delete(root,true); }
+    }
     static int Main(string[] args) {
         if (args.Length == 1 && args[0] == "--idle") { Thread.Sleep(15000); return 0; }
         if (args.Length == 1 && args[0] == "--host") {
@@ -182,6 +239,8 @@ static class ClientTests {
         }
         try {
             Test(ValidPackets);
+            Test(TransferValidation);
+            Test(TransferRoundTrip);
             Test(MalformedPackets);
             Test(Settings);
             Test(PrimaryMonitor);
