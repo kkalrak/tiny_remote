@@ -9,6 +9,7 @@ Windows용 원격 화면 공유 및 제어 프로그램입니다. 메인 PC에�
 1. 메인 PC에서 [뷰어 ZIP](https://github.com/kkalrak/tiny_remote/releases/latest/download/TinyRemote-viewer.zip)을 풀고 `listen-ip.txt`에 메인 PC의 IPv4 주소를 입력합니다.
 2. 클라이언트 PC에서 [클라이언트 ZIP](https://github.com/kkalrak/tiny_remote/releases/latest/download/TinyRemote-client.zip)을 풀고 `main-pc.txt`에 같은 메인 PC 주소를 입력합니다.
 3. 메인 PC에서 `tr_viewer.exe`를 실행한 뒤 공유할 PC에서 `TinyRemoteClient.exe`를 실행합니다. 공유를 끝내려면 클라이언트 트레이 메뉴에서 **공유 종료**를 선택합니다.
+4. 특정 PC를 선택하려면 뷰어 왼쪽 위 **클라이언트 IP**를 누르고 해당 PC의 IPv4 주소를 입력한 뒤 Enter를 누릅니다. 처음에는 현재 연결을 전환하고, 이후 다른 주소를 입력하면 새 창이 열립니다.
 
 > **사용 범위** · 기본 주소는 로컬 테스트용 `127.0.0.1`입니다. 화면 및 제어 연결에는 인증과 암호화가 없습니다. 허가받은 PC와 접근이 통제되는 테스트 네트워크에서만 사용하고 TCP 7010 및 8554를 인터넷에 노출하지 마세요.
 

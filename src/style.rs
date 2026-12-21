@@ -82,7 +82,7 @@ pub fn button(d: &DRAWITEMSTRUCT) {
                 11 => 0xffbc95,
                 12 => 0xbcceff,
                 13 => 0xe0baff,
-                14 => 0x83ddee,
+                6 | 7 | 14 => 0x83ddee,
                 _ => 0xe1e8f3,
             }
         };

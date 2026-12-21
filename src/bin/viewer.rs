@@ -19,6 +19,8 @@ use windows_sys::Win32::{
 
 #[path = "../bridge.rs"]
 mod bridge;
+#[path = "../client_picker.rs"]
+mod client_picker;
 #[path = "../diagnostics.rs"]
 mod diagnostics;
 #[path = "../input.rs"]
@@ -50,7 +52,7 @@ const CAPTURE_LOST: u32 = WM_APP + 3;
 const CHORDS: &[(&str, &[u16])] = &[
     ("시작 메뉴", &[0xe05b]),
     ("실행 (Win+R)", &[0xe05b, 0x13]),
-    ("이전 창 (Alt+Tab)", &[0x38, 0x0f]),
+    ("이전 창", &[0x38, 0x0f]),
     ("클립보드 보내기", &[]),
     ("클립보드 받기", &[]),
 ];
@@ -151,7 +153,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> 
                 EndPaint(hwnd, &ps);
                 0
             }
-            WM_COMMAND => {
+            WM_COMMAND if wp >> 16 == 0 => {
                 PostMessageW(hwnd, ACTION, wp & 0xffff, 0);
                 0
             }
@@ -276,7 +278,7 @@ fn portable_ip(s: &str) -> io::Result<Ipv4Addr> {
 
 fn run() -> io::Result<()> {
     let Options {
-        target,
+        mut target,
         bind,
         stream,
         max_width,
@@ -285,7 +287,8 @@ fn run() -> io::Result<()> {
     let dir = std::env::current_exe()?.parent().unwrap().to_owned();
     let mut ffmpeg = dir.join("ffmpeg.exe");
     let config = dir.join("listen-ip.txt");
-    let (listener, url, service) = if config.try_exists()? {
+    let mut portable = None;
+    let (listener, url, mut service) = if config.try_exists()? {
         if bind.is_some() || stream.is_some() {
             return Err(io::Error::other(
                 "--listen and --stream require external mode (no listen-ip.txt)",
@@ -302,6 +305,7 @@ fn run() -> io::Result<()> {
         } else {
             ip
         };
+        portable = Some((ip, read_ip));
         let (listener, path) = if let Some(target) = target {
             (
                 TcpListener::bind(ip_router::endpoint(target))?,
@@ -313,7 +317,7 @@ fn run() -> io::Result<()> {
         (
             listener,
             format!("rtsp://{read_ip}:8554/{path}"),
-            media::Service::start(dir, ip, target.is_some()),
+            media::Service::start(dir.clone(), ip, target.is_some()),
         )
     } else {
         if target.is_some() {
@@ -368,13 +372,21 @@ fn run() -> io::Result<()> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let mut picker = portable
+            .map(|_| client_picker::Picker::new(hwnd, instance, target))
+            .transpose()?;
+        let mut buttons = Vec::new();
         for (i, (name, _)) in CHORDS.iter().enumerate() {
             let btn = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
                 wide(name).as_ptr(),
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
-                6 + i as i32 * 140,
+                if portable.is_some() {
+                    122 + i as i32 * 140
+                } else {
+                    6 + i as i32 * 140
+                },
                 4,
                 134,
                 28,
@@ -386,6 +398,7 @@ fn run() -> io::Result<()> {
             if btn.is_null() {
                 return Err(io::Error::last_os_error());
             }
+            buttons.push(btn);
         }
         let mut panel = panel::Panel::new(
             hwnd,
@@ -403,14 +416,22 @@ fn run() -> io::Result<()> {
         if SetTimer(hwnd, 1, 15, None) == 0 {
             return Err(io::Error::last_os_error());
         }
-        let worker = {
+        let decode = |url: String| {
             let v = video.clone();
+            let ffmpeg = ffmpeg.clone();
             thread::spawn(move || video::decode(v, url, ffmpeg, max_width))
         };
+        let mut worker = decode(url);
+        let mut toolbar_width = 0;
         let mut status = None;
         let mut current: Option<Arc<Frame>> = None;
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if let Some(id) = picker.as_ref().and_then(|p| p.key(&msg)) {
+                msg.hwnd = hwnd;
+                msg.message = ACTION;
+                msg.wParam = id;
+            }
             if panel.key(&msg) {
                 continue;
             }
@@ -418,6 +439,24 @@ fn run() -> io::Result<()> {
                 WM_TIMER if msg.hwnd == hwnd => {
                     input.poll();
                     panel.tick();
+                    let mut bounds = RECT::default();
+                    GetClientRect(hwnd, &mut bounds);
+                    let width = panel::left(bounds).right;
+                    if width > 0 && width != toolbar_width {
+                        toolbar_width = width;
+                        let start = if portable.is_some() { 122 } else { 6 };
+                        let step = ((width - start) / 5).clamp(90, 140);
+                        for (i, &btn) in buttons.iter().enumerate() {
+                            let name = match (i, step < 110) {
+                                (3, true) => "보내기",
+                                (4, true) => "받기",
+                                (2, false) => "이전 창 (Alt+Tab)",
+                                _ => CHORDS[i].0,
+                            };
+                            SetWindowTextW(btn, wide(name).as_ptr());
+                            MoveWindow(btn, start + i as i32 * step, 4, step - 6, 28, 1);
+                        }
+                    }
                     let control = input.status();
                     // Keep the frame handoff under the same lock as publication.
                     let mut state = video.lock().unwrap();
@@ -510,6 +549,61 @@ fn run() -> io::Result<()> {
                     }
                 }
                 ACTION if msg.hwnd == hwnd => {
+                    if (6..=9).contains(&msg.wParam)
+                        && let (Some(picker), Some((ip, read_ip))) = (&mut picker, portable)
+                    {
+                        input.release();
+                        let mut restart = None;
+                        let result = (|| -> io::Result<()> {
+                            let Some(next) = picker.action(msg.wParam)? else {
+                                return Ok(());
+                            };
+                            if target == Some(next) {
+                                picker.show(false);
+                                return Ok(());
+                            }
+                            if target.is_some() {
+                                let mut cmd = std::process::Command::new(std::env::current_exe()?);
+                                cmd.arg("--client-ip").arg(next.to_string());
+                                if let Some(limit) = max_width {
+                                    cmd.arg("--max-width").arg(limit.to_string());
+                                }
+                                cmd.spawn()?;
+                            } else {
+                                // Reserve the new route before giving up the direct connection.
+                                let replacement =
+                                    Input::new(TcpListener::bind(ip_router::endpoint(next))?)?;
+                                video.lock().unwrap().stop();
+                                worker.thread().unpark();
+                                drop(std::mem::take(&mut service));
+                                input = replacement;
+                                target = Some(next);
+                                current = None;
+                                status = None;
+                                DISPLAY.with_borrow_mut(|d| d.frame = None);
+                                InvalidateRect(hwnd, null(), 0);
+                                service = media::Service::start(dir.clone(), ip, true);
+                                restart = Some(format!("rtsp://{read_ip}:8554/screen/{next}"));
+                            }
+                            picker.selected(next);
+                            Ok(())
+                        })();
+                        if let Some(url) = restart {
+                            let _ = worker.join();
+                            *video.lock().unwrap() = Video::default();
+                            worker = decode(url);
+                        }
+                        if let Err(e) = result {
+                            MessageBoxW(
+                                hwnd,
+                                wide(&e.to_string()).as_ptr(),
+                                wide("클라이언트 IP").as_ptr(),
+                                MB_ICONWARNING,
+                            );
+                            picker.show(true);
+                        }
+                        continue;
+                    }
                     if matches!(msg.wParam, 4 | 5) {
                         clipboard = GetClipboardSequenceNumber();
                         transfer(hwnd, &mut input, msg.wParam == 5, &[], target);

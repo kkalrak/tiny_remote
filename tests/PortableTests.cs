@@ -24,6 +24,8 @@ static class PortableTests {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder title, int capacity);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, string l);
     [StructLayout(LayoutKind.Sequential)]
     struct IoCounters { public ulong Reads, Writes, Other, ReadBytes, WrittenBytes, OtherBytes; }
     [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr process, out IoCounters counters);
@@ -229,18 +231,55 @@ static class PortableTests {
         Wait("automatic MediaMTX restart", () => Listening(8554) && Regex.Matches(Log(Direct), "MediaMTX started").Count >= 2);
         pattern = Pattern("screen");
         Wait("video recovers after restart", () => Regex.Matches(Log(Direct), "Video ready 1280x720").Count >= 2 && Title(direct).Contains("영상 연결"));
+        var hwnd=Find(direct);
+        var edit=GetDlgItem(hwnd,9);
+        Check(edit!=IntPtr.Zero && GetDlgItem(hwnd,6)!=IntPtr.Zero,"Missing IP controls");
+        PostMessage(hwnd,0x111,new IntPtr(6),IntPtr.Zero);
+        Check(SendMessage(edit,0x000C,IntPtr.Zero,"127.0.0.3")!=IntPtr.Zero,"Set IP");
+        PostMessage(hwnd,0x111,new IntPtr(7),IntPtr.Zero);
+        Wait("client IP button switches active viewer",()=>Title(direct).Contains("127.0.0.3") &&
+            !Title(direct).Contains("영상 연결") && Listening(7010) && Listening(8554));
         StopPattern(pattern);
         socket.Close();
+        var standby=Connect("127.0.0.2");
+        Check(Packet(standby).StartsWith("04-"),"Non-selected IP not on standby");
+        var selected=Connect("127.0.0.3");
+        Check(Packet(selected)=="05-00-7F-00-00-03-00-00","Wrong IP selected");
+        selected.WriteByte(1);
+        pattern=Pattern("screen/127.0.0.3");
+        Wait("selected client input and video",()=>Title(direct).Contains("영상 연결") && Title(direct).Contains("입력 연결"));
+        Check(File.ReadAllText(Path.Combine(Logs,"panels","last-client-ip"))=="127.0.0.3","IP preference");
+        StopPattern(pattern);
+        standby.Close();
+        selected.Close();
         Close(direct);
         Wait("direct listeners released", () => !Listening(8554) && !Listening(7010));
     }
 
     static void TestRouting() {
-        var first = OpenViewer("--client-ip 127.0.0.1");
+        var first = OpenViewer("--client-ip 127.0.0.1 --max-width 640");
         Wait("router started", () => Listening(7010) && Listening(8554));
         var routed = Connect("127.0.0.2");
         Check(Packet(routed) == "04-00-00-00-00-00-00-00", "Expected standby");
-        var second = OpenViewer("--client-ip 127.0.0.2 --max-width 640");
+        var hwnd = Find(first);
+        var edit = GetDlgItem(hwnd,9);
+        PostMessage(hwnd,0x111,new IntPtr(6),IntPtr.Zero);
+        Check(SendMessage(edit,0x000C,IntPtr.Zero,"127.0.0.2")!=IntPtr.Zero,"Set second IP");
+        PostMessage(hwnd,0x111,new IntPtr(7),IntPtr.Zero);
+        Process second = null;
+        Wait("IP picker opens a separate viewer",delegate {
+            foreach(var p in Process.GetProcessesByName("tr_viewer")) {
+                if(p.Id!=first.Id && p.StartTime>=first.StartTime &&
+                    Title(p).Contains("127.0.0.2") &&
+                    String.Equals(p.MainModule.FileName,Path.Combine(Viewer,"tr_viewer.exe"),StringComparison.OrdinalIgnoreCase)) {
+                    second=p;
+                    viewers.Add(p);
+                    return true;
+                }
+                p.Dispose();
+            }
+            return false;
+        });
         string packet;
         var watch = Stopwatch.StartNew();
         do { packet = Packet(routed); } while (packet == "04-00-00-00-00-00-00-00" && watch.ElapsedMilliseconds < 6000);
