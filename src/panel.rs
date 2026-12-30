@@ -9,6 +9,8 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener},
     grid::Scroll,
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
     term::{Config, TermMode},
     vte::ansi::Processor,
 };
@@ -31,6 +33,7 @@ use windows_sys::Win32::{
 };
 const FIRST: usize = 10;
 const INPUT_CHAR: u32 = WM_APP + 6;
+const HISTORY: usize = 2000;
 pub fn header(w: i32) -> i32 {
     if w < 300 { 126 } else { 70 }
 }
@@ -61,10 +64,6 @@ unsafe extern "system" fn terminal_window(hwnd: HWND, msg: u32, wp: usize, lp: i
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 mark();
-                0
-            }
-            WM_LBUTTONDOWN => {
-                SetFocus(hwnd);
                 0
             }
             WM_CHAR => {
@@ -107,13 +106,14 @@ struct Console {
     parser: Processor,
     size: Size,
     high: Option<u16>,
+    wheel_remainder: i32,
 }
 impl Console {
     fn new(shell: Shell, size: Size) -> Self {
         let ready = Arc::new(AtomicBool::new(false));
         let term = Term::new(
             Config {
-                scrolling_history: 2000,
+                scrolling_history: HISTORY,
                 ..Default::default()
             },
             &size,
@@ -129,9 +129,11 @@ impl Console {
             parser: Processor::new(),
             size,
             high: None,
+            wheel_remainder: 0,
         }
     }
     fn send(&mut self, text: &str) {
+        self.term.selection = None;
         self.term.scroll_display(Scroll::Bottom);
         if text.contains('\r') {
             self.ready.store(false, Ordering::Relaxed)
@@ -140,6 +142,13 @@ impl Console {
         mark();
     }
     fn char(&mut self, unit: u16) {
+        // Windows emits BS for Backspace. VT applications use DEL for a
+        // single character and may interpret BS as Ctrl+Backspace.
+        if unit == 8 {
+            self.high = None;
+            self.send("\x7f");
+            return;
+        }
         if (0xd800..=0xdbff).contains(&unit) {
             self.high = Some(unit);
             return;
@@ -151,11 +160,41 @@ impl Console {
         };
         self.send(&text);
     }
+    fn wheel(&mut self, delta: i16, pt: POINT, shift: bool) {
+        self.wheel_remainder += i32::from(delta);
+        let ticks = self.wheel_remainder / 120;
+        self.wheel_remainder %= 120;
+        if ticks == 0 {
+            return;
+        }
+        let mode = self.term.mode();
+        if !shift
+            && mode.contains(TermMode::ALT_SCREEN)
+            && mode.intersects(TermMode::MOUSE_MODE)
+            && mode.contains(TermMode::SGR_MOUSE)
+            && self.term.grid().display_offset() == 0
+        {
+            let (cell, _) = cell_at(pt, self.size, 0);
+            let button = if ticks > 0 { 64 } else { 65 };
+            let event = format!("\x1b[<{button};{};{}M", cell.column.0 + 1, cell.line.0 + 1);
+            self.send(&event.repeat(ticks.unsigned_abs() as usize));
+        } else {
+            self.term.scroll_display(Scroll::Delta(3 * ticks));
+            mark();
+        }
+    }
     fn poll(&mut self) -> bool {
         for _ in 0..16 {
             match self.shell.out.try_recv() {
                 Ok(bytes) => {
+                    let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
                     self.parser.advance(&mut self.term, &bytes);
+                    if !was_alt && self.term.mode().contains(TermMode::ALT_SCREEN) {
+                        // Keep lines scrolled out by full-screen programs, but never
+                        // expose history left by the previous full-screen session.
+                        self.term.grid_mut().update_history(0);
+                        self.term.grid_mut().update_history(HISTORY);
+                    }
                     mark();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -445,7 +484,7 @@ impl Panel {
         true
     }
     pub fn key(&mut self, msg: &MSG) -> bool {
-        if msg.hwnd != self.hwnd {
+        if self.hidden || (msg.hwnd != self.hwnd && msg.message != WM_MOUSEWHEEL) {
             return false;
         }
         let Some(c) = &mut self.console else {
@@ -453,19 +492,74 @@ impl Panel {
         };
         match msg.message {
             WM_CHAR | INPUT_CHAR => c.char(msg.wParam as u16),
-            WM_MOUSEWHEEL => {
-                let ticks = (msg.wParam >> 16) as i16 as i32 / 120;
-                if c.term.mode().contains(TermMode::ALT_SCREEN) {
-                    c.send(if ticks > 0 { "\x1b[A" } else { "\x1b[B" })
-                } else {
-                    c.term.scroll_display(Scroll::Delta(3 * ticks));
-                    mark();
+            WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => unsafe {
+                if msg.message == WM_LBUTTONDOWN {
+                    SetFocus(self.hwnd);
+                    SetCapture(self.hwnd);
+                } else if GetCapture() != self.hwnd {
+                    return false;
                 }
+                let pt = POINT {
+                    x: msg.lParam as i16 as i32,
+                    y: (msg.lParam >> 16) as i16 as i32,
+                };
+                let (point, side) = cell_at(pt, c.size, c.term.grid().display_offset());
+                if msg.message == WM_LBUTTONDOWN {
+                    c.term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+                } else if let Some(selection) = &mut c.term.selection {
+                    selection.update(point, side);
+                }
+                if msg.message == WM_LBUTTONUP {
+                    ReleaseCapture();
+                }
+                mark();
+            },
+            WM_MOUSEWHEEL => {
+                // Windows can deliver wheel events to the focused window instead of the hovered one.
+                let mut pt = POINT {
+                    x: msg.lParam as i16 as i32,
+                    y: (msg.lParam >> 16) as i16 as i32,
+                };
+                unsafe {
+                    ScreenToClient(self.hwnd, &mut pt);
+                }
+                if pt.x < 0
+                    || pt.y < 0
+                    || pt.x >= self.pixels.0 as i32
+                    || pt.y >= self.pixels.1 as i32
+                {
+                    return false;
+                }
+                c.wheel((msg.wParam >> 16) as i16, pt, msg.wParam & 4 != 0);
             }
             WM_KEYDOWN => {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
                 let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
                 match msg.wParam as u16 {
+                    VK_C if ctrl => {
+                        if msg.lParam & (1 << 30) != 0 {
+                            return true;
+                        }
+                        if let Some(text) = c.term.selection_to_string() {
+                            if copy_text(self.hwnd, &text) {
+                                c.term.selection = None;
+                                mark();
+                            } else {
+                                log("Could not copy terminal selection");
+                            }
+                        } else if !shift {
+                            c.send("\x03");
+                        }
+                    }
+                    VK_BACK if ctrl => c.send("\x17"),
+                    VK_PRIOR | VK_NEXT if shift => {
+                        c.term.scroll_display(if msg.wParam as u16 == VK_PRIOR {
+                            Scroll::PageUp
+                        } else {
+                            Scroll::PageDown
+                        });
+                        mark();
+                    }
                     VK_V if ctrl => {
                         if let Some(text) = clipboard(self.hwnd) {
                             if c.term.mode().contains(TermMode::BRACKETED_PASTE) {
@@ -492,6 +586,43 @@ impl Panel {
             _ => return false,
         }
         true
+    }
+}
+fn cell_at(pt: POINT, size: Size, offset: usize) -> (Point, Side) {
+    let x = (pt.x - PAD).clamp(0, i32::from(size.0) * CW - 1);
+    let row = ((pt.y - PAD) / CH).clamp(0, i32::from(size.1) - 1);
+    let side = if x % CW < CW / 2 {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    (
+        Point::new(Line(row - offset as i32), Column((x / CW) as usize)),
+        side,
+    )
+}
+
+fn copy_text(hwnd: HWND, text: &str) -> bool {
+    let data = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+        if h.is_null() {
+            return false;
+        }
+        let p = GlobalLock(h).cast::<u16>();
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            GlobalUnlock(h);
+            if OpenClipboard(hwnd) != 0 {
+                let ok = EmptyClipboard() != 0 && !SetClipboardData(13, h).is_null();
+                CloseClipboard();
+                if ok {
+                    return true;
+                }
+            }
+        }
+        GlobalFree(h);
+        false
     }
 }
 fn clipboard(hwnd: HWND) -> Option<String> {
@@ -538,6 +669,38 @@ mod tests {
         }
     }
     #[test]
+    fn selection_copies_wide_text_from_scrollback() {
+        let size = Size(20, 3);
+        let (input, _) = mpsc::sync_channel(1);
+        let mut term = Term::new(
+            Config::default(),
+            &size,
+            Events {
+                input,
+                ready: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, "한글 text\r\n2\r\n3\r\n4".as_bytes());
+        term.scroll_display(Scroll::Delta(3));
+        let offset = term.grid().display_offset();
+        assert_eq!(offset, 1);
+        let (p, side) = cell_at(POINT { x: PAD, y: PAD }, size, offset);
+        let mut selection = Selection::new(SelectionType::Simple, p, side);
+        let (p, side) = cell_at(
+            POINT {
+                x: PAD + 9 * CW,
+                y: PAD,
+            },
+            size,
+            offset,
+        );
+        selection.update(p, side);
+        term.selection = Some(selection);
+        assert_eq!(term.selection_to_string().as_deref(), Some("한글 text"));
+    }
+
+    #[test]
     fn conpty_prefills_only_an_empty_prompt() {
         let root = std::env::current_exe()
             .unwrap()
@@ -554,7 +717,26 @@ mod tests {
         until(&mut c, |c| {
             c.ready.load(Ordering::Relaxed) && screen(c).contains("echo4242")
         });
-        c.send("already");
+        c.send("1..40\r");
+        until(&mut c, |c| {
+            screen(c).contains("3940PS") && screen(c).ends_with('>')
+        });
+        c.send("alreadyX");
+        until(&mut c, |c| screen(c).ends_with("alreadyX"));
+        c.wheel(60, POINT::default(), false);
+        assert_eq!(c.term.grid().display_offset(), 0);
+        c.wheel(60, POINT::default(), false);
+        assert_eq!(c.term.grid().display_offset(), 3);
+        c.wheel(-120, POINT::default(), false);
+        assert_eq!(c.term.grid().display_offset(), 0);
+        c.char(8);
+        until(&mut c, |c| screen(c).ends_with("already"));
+        c.send("한글");
+        until(&mut c, |c| screen(c).ends_with("already한글"));
+        c.char(8);
+        until(&mut c, |c| screen(c).ends_with("already한"));
+        c.char(8);
+        until(&mut c, |c| screen(c).ends_with("already"));
         c.launch(0);
         until(&mut c, |c| screen(c).ends_with("already"));
         c.send("\x03");
@@ -570,6 +752,9 @@ mod tests {
         {
             c.launch(i);
             until(&mut c, |c| screen(c).ends_with(end));
+            if i == 0 {
+                assert!(screen(&c).contains("--no-alt-screen"));
+            }
             c.launch((i + 1) % 4);
             std::thread::sleep(Duration::from_millis(150));
             c.poll();
@@ -577,5 +762,20 @@ mod tests {
             c.send("\x03");
             until(&mut c, |c| screen(c).ends_with('>'));
         }
+        // Capture exactly what the application would receive, without
+        // feeding any escape sequence into the user's shell.
+        let (tx, rx) = mpsc::sync_channel(8);
+        c.shell.input = tx;
+        c.term.swap_alt();
+        c.wheel(120, POINT::default(), false);
+        c.wheel(-120, POINT::default(), false);
+        assert!(rx.try_recv().is_err());
+        c.parser.advance(&mut c.term, b"\x1b[?1000h\x1b[?1006h");
+        c.wheel(120, POINT::default(), false);
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[<64;1;1M");
+        c.wheel(-120, POINT::default(), true);
+        assert!(rx.try_recv().is_err());
+        c.char(8);
+        assert_eq!(rx.try_recv().unwrap(), b"\x7f");
     }
 }

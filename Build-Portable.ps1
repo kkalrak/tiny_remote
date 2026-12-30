@@ -54,7 +54,7 @@ $media = Resolve-PortableTool $MediaMTXPath 'mediamtx.exe' (Join-Path $PSScriptR
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (!(Test-Path -LiteralPath $csc -PathType Leaf)) { throw 'The 64-bit .NET Framework C# compiler is required.' }
 $root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$viewer = Join-Path $root 'viewer'
+$server = Join-Path $root 'server'
 $client = Join-Path $root 'client'
 $build = Join-Path $PSScriptRoot 'target\portable'
 Push-Location -LiteralPath $PSScriptRoot
@@ -67,30 +67,30 @@ try {
     & $csc /nologo /codepage:65001 /warnaserror+ /optimize+ /define:TRANSFER_HOST /target:winexe "/out:$build\tr_transfer.exe" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll Transfer.cs SignedTransfer.cs TransferWindow.cs
     if ($LASTEXITCODE) { throw 'Transfer helper build failed' }
 
-    foreach ($folder in @($viewer, $client)) {
+    foreach ($folder in @($server, $client)) {
         [void][IO.Directory]::CreateDirectory($folder)
         Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $folder 'ffmpeg.exe')
         Copy-PortableLicense $ffmpeg $folder 'FFmpeg'
         Copy-Item -LiteralPath 'NETWORK.md' -Destination $folder
         Copy-Item -LiteralPath 'Pair-Transfer.ps1' -Destination $folder
     }
-    Copy-Item -LiteralPath "$build\release\viewer.exe" -Destination (Join-Path $viewer 'tr_viewer.exe')
-    Copy-Item -LiteralPath "$build\tr_transfer.exe" -Destination $viewer
-    Copy-Item -LiteralPath "$build\release\tr_agent.exe" -Destination $viewer
-    Copy-Item -LiteralPath $media -Destination (Join-Path $viewer 'mediamtx.exe')
-    Copy-PortableLicense $media $viewer 'MediaMTX'
-    Copy-Item -LiteralPath 'New-ViewerShortcuts.ps1','New-QuickClient.ps1' -Destination $viewer
+    Copy-Item -LiteralPath "$build\release\viewer.exe" -Destination (Join-Path $server 'tr_viewer.exe')
+    Copy-Item -LiteralPath "$build\tr_transfer.exe" -Destination $server
+    Copy-Item -LiteralPath "$build\release\tr_agent.exe" -Destination $server
+    Copy-Item -LiteralPath $media -Destination (Join-Path $server 'mediamtx.exe')
+    Copy-PortableLicense $media $server 'MediaMTX'
+    Copy-Item -LiteralPath 'New-ViewerShortcuts.ps1','New-QuickClient.ps1' -Destination $server
     Copy-Item -LiteralPath "$build\TinyRemoteClient.exe" -Destination $client
-    Write-PortableSettings (Join-Path $viewer 'mediamtx.yml') (Get-Content -LiteralPath 'mediamtx.yml' -Encoding UTF8)
-    Write-PortableSettings (Join-Path $viewer 'listen-ip.txt') @($ListenIP)
+    Write-PortableSettings (Join-Path $server 'mediamtx.yml') (Get-Content -LiteralPath 'mediamtx.yml' -Encoding UTF8)
+    Write-PortableSettings (Join-Path $server 'listen-ip.txt') @($ListenIP)
     Write-PortableSettings (Join-Path $client 'main-pc.txt') $MainPC
     if ($Zip) {
         $common = @('ffmpeg.exe','NETWORK.md','FFmpeg-LICENSE.txt','Pair-Transfer.ps1')
         $files = @{
-            viewer = $common + @('tr_viewer.exe','tr_transfer.exe','tr_agent.exe','mediamtx.exe','MediaMTX-LICENSE.txt','New-ViewerShortcuts.ps1','New-QuickClient.ps1','mediamtx.yml','listen-ip.txt')
+            server = $common + @('tr_viewer.exe','tr_transfer.exe','tr_agent.exe','mediamtx.exe','MediaMTX-LICENSE.txt','New-ViewerShortcuts.ps1','New-QuickClient.ps1','mediamtx.yml','listen-ip.txt')
             client = $common + @('TinyRemoteClient.exe','main-pc.txt')
         }
-        foreach ($part in @('viewer','client')) {
+        foreach ($part in @('server','client')) {
             $paths = @($files[$part] | ForEach-Object { Join-Path (Join-Path $root $part) $_ } |
                 Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
             Compress-Archive -LiteralPath $paths -DestinationPath (Join-Path $root "TinyRemote-$part.zip") -Force

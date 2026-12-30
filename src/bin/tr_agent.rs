@@ -10,7 +10,7 @@ const GUIDE: &str = r#"Tiny Remote controls this viewer's remote desktop only. S
 Use pointer and press for remote interaction. Example: press {"keys":"ctrl+c"}. The toolbar shortcuts are win, win+r and alt+tab.
 Send Unicode text with clipboard_send {"text":"안녕하세요"}. Omit text to use the viewer PC's clipboard for text or an image. Use file_send with a local path or omit it for files copied in Explorer.
 For reverse transfer copy on the remote PC first, then request clipboard_receive or file_receive. Receiving changes the viewer PC clipboard and does not return private contents to the model.
-Mutually paired PCs automatically accept explicitly requested transfers. Otherwise people approve in visible dialogs. Do not automate approval. Poll transfer_status with the returned id until phase=completed and active=false. Only then focus the intended app and press ctrl+v if requested. Stop on failed, cancelled or disconnect. Use transfer_cancel with the same id to stop. Never retry a rejected request without permission.
+Transfers proceed without approval dialogs. Poll transfer_status with the returned id until phase=completed and active=false. Only then focus the intended app and press ctrl+v if requested. Stop on failed, cancelled or disconnect. Use transfer_cancel with the same id to stop. Never retry a failed request without permission.
 Use viewer for panel layout, releasing input or opening the client picker. The user chooses the IP. Check status again after a change."#;
 
 fn tools() -> Value {

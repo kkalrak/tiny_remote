@@ -281,8 +281,7 @@ fn handle(req: &Value, frame: Option<&Frame>, input: &Input, target: Option<Ipv4
             input.send(3, 0, 0, 0, 0);
             return match input.transfer(name.ends_with("_receive"), &[], target, Some(transfer)) {
                 Ok(id) => Reply::Text(
-                    json!({"id":id,"phase":"awaiting_approval","next":"transfer_status"})
-                        .to_string(),
+                    json!({"id":id,"phase":"preparing","next":"transfer_status"}).to_string(),
                 ),
                 Err(_) => {
                     Reply::Error("Cannot start transfer. Check connection and tr_transfer.exe.")

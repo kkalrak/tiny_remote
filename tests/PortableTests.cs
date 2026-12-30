@@ -13,7 +13,7 @@ using System.Threading;
 // The only publisher is FFmpeg's synthetic testsrc2. No real desktop or input.
 static class PortableTests {
     static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
-    static readonly string Viewer = Path.Combine(Root, "viewer");
+    static readonly string Server = Path.Combine(Root, "server");
     static readonly string Logs = Path.Combine(Root, "logs-" + Guid.NewGuid().ToString("N"));
     static readonly List<Process> viewers = new List<Process>();
     static readonly List<Process> patterns = new List<Process>();
@@ -26,6 +26,7 @@ static class PortableTests {
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, string l);
+    [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [StructLayout(LayoutKind.Sequential)]
     struct IoCounters { public ulong Reads, Writes, Other, ReadBytes, WrittenBytes, OtherBytes; }
     [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr process, out IoCounters counters);
@@ -55,6 +56,17 @@ static class PortableTests {
         GetWindowText(Find(viewer), title, title.Capacity);
         return title.ToString();
     }
+    static void PressCtrlShiftC(IntPtr hwnd) {
+        keybd_event(0x11, 0, 0, UIntPtr.Zero);
+        keybd_event(0x10, 0, 0, UIntPtr.Zero);
+        try {
+            Check(PostMessage(hwnd, 0x100, new IntPtr(0x43), new IntPtr(0x2E << 16)), "PostMessage failed");
+            Thread.Sleep(300);
+        } finally {
+            keybd_event(0x10, 0, 2, UIntPtr.Zero);
+            keybd_event(0x11, 0, 2, UIntPtr.Zero);
+        }
+    }
     static void Wait(string label, Func<bool> condition) {
         var watch = Stopwatch.StartNew();
         while (!condition()) {
@@ -79,8 +91,8 @@ static class PortableTests {
         using (var reader = new StreamReader(stream)) return reader.ReadToEnd();
     }
     static Process OpenViewer(string options) {
-        var start = new ProcessStartInfo(Path.Combine(Viewer, "tr_viewer.exe"), options) {
-            WorkingDirectory = Viewer, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden
+        var start = new ProcessStartInfo(Path.Combine(Server, "tr_viewer.exe"), options) {
+            WorkingDirectory = Server, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden
         };
         start.EnvironmentVariables["TINY_REMOTE_LOG_DIR"] = Logs;
         start.EnvironmentVariables["TINY_REMOTE_SETTINGS_DIR"] = Path.Combine(Logs, "panels");
@@ -119,7 +131,7 @@ static class PortableTests {
         string args = "-nostdin -hide_banner -loglevel error -re -f lavfi -i testsrc2=size=1920x1080:rate=25 " +
             "-c:v libx264 -preset ultrafast -tune zerolatency -g 25 -bf 0 -pix_fmt yuv420p " +
             "-rtsp_transport tcp -f rtsp rtsp://127.0.0.1:8554/" + path;
-        var p = Process.Start(new ProcessStartInfo(Path.Combine(Viewer, "ffmpeg.exe"), args) {
+        var p = Process.Start(new ProcessStartInfo(Path.Combine(Server, "ffmpeg.exe"), args) {
             UseShellExecute = false, CreateNoWindow = true
         });
         patterns.Add(p);
@@ -129,26 +141,41 @@ static class PortableTests {
         if (!p.HasExited) { p.Kill(); p.WaitForExit(3000); }
     }
 
-    static void TestAgentApproval() {
-        var start=new ProcessStartInfo(Path.Combine(Viewer,"tr_transfer.exe"),"mcp-clipboard-send loopback") {
+    static void TestAgentAutoAccept() {
+        var start=new ProcessStartInfo(Path.Combine(Server,"tr_transfer.exe"),"mcp-clipboard-send loopback") {
             UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,
             WindowStyle=ProcessWindowStyle.Hidden
         };
         using(var helper=Process.Start(start)) {
             try {
-                var test=System.Threading.Tasks.Task.Run(delegate {
-                    var input=new BinaryReader(helper.StandardOutput.BaseStream);
-                    var output=new BinaryWriter(helper.StandardInput.BaseStream);
-                    var data=Encoding.UTF8.GetBytes(new String('한',10000));
+                var data=Encoding.UTF8.GetBytes(new String('한',10000));
+                using(var output=new BinaryWriter(helper.StandardInput.BaseStream)) {
                     output.Write(data.Length); output.Write(data); output.Flush();
-                    Check(input.ReadUInt16()==65535 && input.ReadByte()==1,"Data sent before approval");
-                    Check(input.ReadBytes(5).Length==5,"Short progress event");
-                    output.Write((ushort)0); output.Flush();
-                    Check(input.ReadUInt16()==65535 && input.ReadByte()==6,"Missing cancel event");
-                    Check(input.ReadBytes(5).Length==5 && input.ReadUInt16()==0,"Unexpected clipboard payload");
-                });
-                Check(test.Wait(12000) && helper.WaitForExit(3000) && helper.ExitCode==0,"Agent helper timeout");
-                Console.WriteLine("PASS agent Unicode transfer requires approval and supports cancellation");
+                    var wire=new TransferChannel(1,delegate(byte[] payload) {
+                        output.Write((ushort)payload.Length); output.Write(payload); output.Flush();
+                    });
+                    var test=System.Threading.Tasks.Task.Run(delegate {
+                        var exchange=new Exchange(wire,Logs,delegate{});
+                        var items=exchange.Manifest();
+                        var received=exchange.Receive(items);
+                        wire.Ack();
+                        Check(received.Count==0 && items.Length==1 && items[0].Kind==1 &&
+                            System.Linq.Enumerable.SequenceEqual(data,items[0].Data),"agent Unicode payload");
+                    });
+                    var pump=System.Threading.Tasks.Task.Run(delegate {
+                        try {
+                            var input=new BinaryReader(helper.StandardOutput.BaseStream);
+                            while(true) {
+                                int n=input.ReadUInt16();
+                                if(n==0) break;
+                                if(n==65535) { input.ReadBytes(6); continue; }
+                                wire.Push(input.ReadBytes(n));
+                            }
+                        } finally { wire.Stop(); }
+                    });
+                    Check(test.Wait(12000) && pump.Wait(8000) && helper.WaitForExit(3000) && helper.ExitCode==0,"Agent helper timeout");
+                }
+                Console.WriteLine("PASS agent Unicode transfer proceeds without approval");
             } finally { if(!helper.HasExited) helper.Kill(); }
         }
     }
@@ -157,7 +184,7 @@ static class PortableTests {
         var payload=new byte[1200011];
         new Random(7).NextBytes(payload);
         File.WriteAllBytes(source,payload);
-        var start=new ProcessStartInfo(Path.Combine(Viewer,"tr_transfer.exe"),"send loopback \""+source+"\"") {
+        var start=new ProcessStartInfo(Path.Combine(Server,"tr_transfer.exe"),"send loopback \""+source+"\"") {
             UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,
             WindowStyle=ProcessWindowStyle.Hidden
         };
@@ -192,7 +219,7 @@ static class PortableTests {
     }
     static void TestTransferCancel(Process viewer, NetworkStream socket) {
         // Simulate a denied reverse request. Never touch the system clipboard.
-        PostMessage(Find(viewer),0x111,new IntPtr(5),IntPtr.Zero);
+        PressCtrlShiftC(Find(viewer));
         var reader=new BinaryReader(socket);
         byte[] header;
         var clock=Stopwatch.StartNew();
@@ -245,7 +272,7 @@ static class PortableTests {
         var match = Regex.Match(Log(Direct), @"MediaMTX started on 127\.0\.0\.1:8554, pid (\d+)");
         Check(match.Success, "Missing test server PID");
         using (var media = Process.GetProcessById(int.Parse(match.Groups[1].Value))) {
-            Check(String.Equals(media.MainModule.FileName, Path.Combine(Viewer, "mediamtx.exe"),
+            Check(String.Equals(media.MainModule.FileName, Path.Combine(Server, "mediamtx.exe"),
                 StringComparison.OrdinalIgnoreCase) && media.StartTime >= direct.StartTime, "Unexpected process identity");
             media.Kill();
         }
@@ -294,7 +321,7 @@ static class PortableTests {
             foreach(var p in Process.GetProcessesByName("tr_viewer")) {
                 if(p.Id!=first.Id && p.StartTime>=first.StartTime &&
                     Title(p).Contains("127.0.0.2") &&
-                    String.Equals(p.MainModule.FileName,Path.Combine(Viewer,"tr_viewer.exe"),StringComparison.OrdinalIgnoreCase)) {
+                    String.Equals(p.MainModule.FileName,Path.Combine(Server,"tr_viewer.exe"),StringComparison.OrdinalIgnoreCase)) {
                     second=p;
                     viewers.Add(p);
                     return true;
@@ -390,8 +417,8 @@ static class PortableTests {
         Console.WriteLine("Portable test logs: " + Logs);
         try {
             Check(!Listening(7010) && !Listening(8554), "Test requires unused loopback ports 7010 and 8554");
-            Check(File.ReadAllText(Path.Combine(Viewer, "listen-ip.txt")).Trim() == "127.0.0.1", "Non-local configuration");
-            TestAgentApproval();
+            Check(File.ReadAllText(Path.Combine(Server, "listen-ip.txt")).Trim() == "127.0.0.1", "Non-local configuration");
+            TestAgentAutoAccept();
             TestHelper();
             TestDirect();
             TestRouting();

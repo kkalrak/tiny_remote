@@ -53,8 +53,6 @@ const CHORDS: &[(&str, &[u16])] = &[
     ("시작 메뉴", &[0xe05b]),
     ("실행 (Win+R)", &[0xe05b, 0x13]),
     ("이전 창", &[0x38, 0x0f]),
-    ("클립보드 보내기", &[]),
-    ("클립보드 받기", &[]),
 ];
 fn transfer(
     hwnd: HWND,
@@ -95,6 +93,18 @@ fn viewport(rect: RECT, f: &Frame) -> RECT {
         bottom: y + dh,
     }
 }
+// Only a stream transition or a resolution change can leave stale pixels
+// outside the image. Window and panel layout changes invalidate separately.
+fn frame_damage(area: RECT, previous: Option<&Frame>, next: Option<&Frame>) -> RECT {
+    if let (Some(a), Some(b)) = (previous, next)
+        && a.header.biWidth == b.header.biWidth
+        && a.header.biHeight == b.header.biHeight
+    {
+        return viewport(area, b);
+    }
+    RECT { top: BAR, ..area }
+}
+
 struct Display {
     frame: Option<Arc<Frame>>,
 }
@@ -148,7 +158,12 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> 
                     } else {
                         style::fill(dc, ps.rcPaint, 0x0b1018);
                     }
-                    style::chrome(dc, r, d.frame.is_none());
+                    if d.frame.is_none()
+                        || ps.rcPaint.top < BAR
+                        || ps.rcPaint.right > panel::left(r).right
+                    {
+                        style::chrome(dc, r, d.frame.is_none());
+                    }
                 });
                 EndPaint(hwnd, &ps);
                 0
@@ -445,11 +460,9 @@ fn run() -> io::Result<()> {
                     if width > 0 && width != toolbar_width {
                         toolbar_width = width;
                         let start = if portable.is_some() { 122 } else { 6 };
-                        let step = ((width - start) / 5).clamp(90, 140);
+                        let step = ((width - start) / CHORDS.len() as i32).clamp(90, 140);
                         for (i, &btn) in buttons.iter().enumerate() {
                             let name = match (i, step < 110) {
-                                (3, true) => "보내기",
-                                (4, true) => "받기",
                                 (2, false) => "이전 창 (Alt+Tab)",
                                 _ => CHORDS[i].0,
                             };
@@ -471,6 +484,9 @@ fn run() -> io::Result<()> {
                         (None, None) => false,
                         _ => true,
                     };
+                    let damage = changed.then(|| {
+                        frame_damage(panel::left(bounds), current.as_deref(), next.as_deref())
+                    });
                     if changed {
                         current = next;
                         DISPLAY.with_borrow_mut(|d| d.frame = current.clone());
@@ -497,11 +513,11 @@ fn run() -> io::Result<()> {
                             }
                         }
                     }
-                    if changed {
+                    if let Some(rect) = damage {
                         if current.is_none() {
                             input.release();
                         }
-                        InvalidateRect(hwnd, null(), 0);
+                        InvalidateRect(hwnd, &rect, 0);
                     }
                     if (current.is_none() || control != Status::Ready) && GetCapture() == hwnd {
                         ReleaseCapture();
@@ -622,12 +638,6 @@ fn run() -> io::Result<()> {
                             );
                             picker.show(true);
                         }
-                        continue;
-                    }
-                    if matches!(msg.wParam, 4 | 5) {
-                        clipboard = GetClipboardSequenceNumber();
-                        transfer(hwnd, &mut input, msg.wParam == 5, &[], target);
-                        SetFocus(hwnd);
                         continue;
                     }
                     input.release();
@@ -760,6 +770,40 @@ mod tests {
             (area.left, area.right, area.top, area.bottom),
             (0, 800, BAR + 75, BAR + 525)
         );
+    }
+
+    #[test]
+    fn video_updates_leave_toolbar_and_panel_untouched() {
+        let mut frame = Frame::default();
+        frame.header.biWidth = 1920;
+        frame.header.biHeight = 1080;
+        let mut resized = Frame::default();
+        resized.header.biWidth = 800;
+        resized.header.biHeight = 600;
+        let bounds = RECT {
+            right: 1200,
+            bottom: BAR + 600,
+            ..Default::default()
+        };
+        panel::reserve(400);
+        let area = panel::left(bounds);
+        let image = frame_damage(area, Some(&frame), Some(&frame));
+        assert_eq!(
+            (image.left, image.top, image.right, image.bottom),
+            (0, BAR + 75, 800, BAR + 525)
+        );
+        for (old, new) in [
+            (None, Some(&frame)),
+            (Some(&frame), None),
+            (Some(&frame), Some(&resized)),
+        ] {
+            let dirty = frame_damage(area, old, new);
+            assert_eq!(
+                (dirty.left, dirty.top, dirty.right, dirty.bottom),
+                (0, BAR, 800, bounds.bottom)
+            );
+        }
+        panel::reserve(0);
     }
 
     #[test]

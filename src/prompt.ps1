@@ -1,6 +1,6 @@
 Import-Module PSReadLine -ErrorAction Stop
 $global:trLines = @(
-    'codex -c $env:TR_CODEX --dangerously-bypass-approvals-and-sandbox'
+    'codex --no-alt-screen -c $env:TR_CODEX --dangerously-bypass-approvals-and-sandbox'
     'claude --mcp-config $env:TR_CLAUDE --dangerously-skip-permissions'
     'opencode --auto'
     'pi -a --extension $env:TR_PI'

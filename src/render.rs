@@ -112,6 +112,12 @@ impl Renderer {
                 if cell.flags.contains(Flags::INVERSE) {
                     std::mem::swap(&mut fg, &mut back)
                 }
+                if display.selection.as_ref().is_some_and(|s| {
+                    s.contains_cell(&entry, display.cursor.point, CursorShape::Hidden)
+                }) {
+                    back = 0x31577e;
+                    fg = 0xffffff;
+                }
                 let x = (PAD + entry.point.column.0 as i32 * CW) as f32;
                 let y = (PAD + (entry.point.line.0 + display.display_offset as i32) * CH) as f32;
                 let width = if cell.flags.contains(Flags::WIDE_CHAR) {

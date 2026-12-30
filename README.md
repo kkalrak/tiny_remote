@@ -6,7 +6,7 @@ Windows용 원격 화면 공유 및 제어 프로그램입니다. 메인 PC에�
 
 ## 시작하기
 
-1. 메인 PC에서 [뷰어 ZIP](https://github.com/kkalrak/tiny_remote/releases/latest/download/TinyRemote-viewer.zip)을 풀고 `listen-ip.txt`에 메인 PC의 IPv4 주소를 입력합니다.
+1. 메인 PC에서 [서버 ZIP](https://github.com/kkalrak/tiny_remote/releases/latest/download/TinyRemote-server.zip)을 풀고 `listen-ip.txt`에 메인 PC의 IPv4 주소를 입력합니다.
 2. 클라이언트 PC에서 [클라이언트 ZIP](https://github.com/kkalrak/tiny_remote/releases/latest/download/TinyRemote-client.zip)을 풀고 `main-pc.txt`에 같은 메인 PC 주소를 입력합니다.
 3. 메인 PC에서 `tr_viewer.exe`를 실행한 뒤 공유할 PC에서 `TinyRemoteClient.exe`를 실행합니다. 공유를 끝내려면 클라이언트 트레이 메뉴에서 **공유 종료**를 선택합니다.
 4. 특정 PC를 선택하려면 뷰어 왼쪽 위 **클라이언트 IP**를 누르고 해당 PC의 IPv4 주소를 입력한 뒤 Enter를 누릅니다. 처음에는 현재 연결을 전환하고, 이후 다른 주소를 입력하면 새 창이 열립니다.
@@ -24,7 +24,7 @@ Windows용 원격 화면 공유 및 제어 프로그램입니다. 메인 PC에�
 
 에이전트 CLI는 별도로 설치합니다. 버튼을 누르면 명령이 입력되고 Enter를 누르면 실행됩니다. **일부 명령은 승인 절차와 샌드박스를 생략합니다.** 실행 전 [옵션과 권한 범위](NETWORK.md#powershell과-에이전트)를 확인하세요.
 
-기본 전송은 매번 승인을 요청합니다. [최초 한 번만 허용하는 전용 ZIP과 TLS 페어링](NETWORK.md#전송-페어링)을 사용하려면 양쪽 모두 v0.5.0 이상으로 업데이트하세요. 뷰어와 함께 제공되는 `tr_transfer.exe`는 같은 폴더에 두세요. [전송 방법과 제한 사항](NETWORK.md#클립보드와-파일-전송)을 확인하세요.
+수동·에이전트 전송 모두 승인 없이 바로 처리합니다. [전용 ZIP과 TLS 페어링](NETWORK.md#전송-페어링)은 전송 암호화와 상대 인증을 위해 사용합니다. 양쪽 모두 v0.6.0 이상으로 업데이트하세요. 뷰어와 함께 제공되는 `tr_transfer.exe`는 같은 폴더에 두세요. [전송 방법과 제한 사항](NETWORK.md#클립보드와-파일-전송)을 확인하세요.
 
 ## 소스 빌드
 

@@ -291,7 +291,7 @@ impl Input {
         if managed {
             *peer.progress.lock().unwrap() = Some(Progress {
                 id,
-                phase: "awaiting_approval",
+                phase: "preparing",
                 percent: 0,
                 speed: 0,
             });

@@ -155,7 +155,7 @@ pub fn chrome(dc: HDC, r: RECT, waiting: bool) {
             if w < 270 {
                 "Enter로 실행"
             } else {
-                "Enter로 실행   ·   Ctrl+C로 취소"
+                "드래그 후 Ctrl+C 복사 · Enter 실행"
             },
             0xa7bacf,
             DT_CENTER,

@@ -277,7 +277,7 @@ sealed class Exchange {
                 w.Write(item.Kind); w.Write(item.Size); w.Write(item.Width); w.Write(item.Height);
                 w.Write(item.Name); w.Write(item.Digest);
             }
-            report("상대방 승인 대기",0,0);
+            report("준비",0,0);
             wire.Send(ms.ToArray());
         }
         foreach(var item in items) {
