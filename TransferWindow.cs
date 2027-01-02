@@ -49,13 +49,14 @@ sealed class TransferWindow : Form {
         cancel.Click+=delegate { Close(); };
         allow.Click+=delegate {
             if(!asking || wire.Closed) return;
-            asking=false; allow.Visible=false; TopMost=false;
+            asking=false; allow.Visible=false; TopMost=false; Hide();
             try { accepted(); } catch(Exception e) { Finish(e.Message,false); }
         };
         timer.Tick+=delegate {
             if(finished) { if(clock.ElapsedMilliseconds-started>4500) Close(); return; }
-            if(wire.Closed) { Finish("전송이 취소되었거나 연결이 끊겼습니다.",false,6); return; }
-            if(asking) return;
+            // A peer can close immediately after its final ACK. Let the worker drain it.
+            if(asking && wire.Closed) { Finish("전송이 취소되었거나 연결이 끊겼습니다.",false,6); return; }
+            if(asking || (!Visible && notify==null)) return;
             lock(gate) {
                 title.Text=label;
                 bar.Value=total==0?0:(int)(done*1000.0/total);
@@ -66,7 +67,7 @@ sealed class TransferWindow : Form {
                     (done-baseline)/1048576.0*1000/Math.Max(1,clock.ElapsedMilliseconds-started));
             }
         };
-        Shown+=delegate {
+        Action startTransfer=delegate {
             timer.Start();
             Work(delegate {
                 try { wire.PairIfConfigured(peer,client,sending,delegate {
@@ -90,7 +91,15 @@ sealed class TransferWindow : Form {
                 });
             });
         };
-        FormClosed+=delegate { timer.Dispose(); wire.Stop(); if(!finished && notify!=null) notify(6,0,0); };
+        // Dispatch callbacks on the STA without showing or focusing a window.
+        CreateHandle();
+        BeginInvoke(startTransfer);
+        FormClosed+=delegate {
+            timer.Dispose();
+            wire.Stop();
+            if(!finished && notify!=null) notify(6,0,0);
+            Application.ExitThread();
+        };
     }
     void BeginTransfer() {
             // Transfers proceed without an approval dialog. Pairing (when
@@ -106,7 +115,7 @@ sealed class TransferWindow : Form {
     void Ask(string heading,string message,string button,Action next) {
         if(notify!=null) notify(1,0,0);
         asking=true; title.Text=heading; detail.Text=message; accepted=next;
-        allow.Text=button; allow.Visible=true; TopMost=true; cancel.Focus();
+        allow.Text=button; allow.Visible=true; TopMost=true; Show(); cancel.Focus();
     }
     void Report(string name,long position,long length) {
         lock(gate) {
@@ -141,13 +150,15 @@ sealed class TransferWindow : Form {
                 if(agentMode!=null && (agentMode=="mcp-file-send")!=(items[0].Kind==0))
                     throw new InvalidDataException("클립보드 형식이 변경됐습니다.");
             }
+            if(items[0].Kind==0) Show();
             Work(delegate {
                 exchange.Send(items);
-                Post(delegate { Finish("상대방 클립보드에 복사했습니다. 대상 창에서 Ctrl+V를 누르세요.",true); });
+                Post(delegate { Finish(null,true); });
             });
         } catch(Exception e) { Finish(e.Message,false); }
     }
     void StartReceive() {
+        if(items[0].Kind==0) Show();
         Work(delegate {
             StringCollection paths=exchange.Receive(items);
             Post(delegate {
@@ -157,7 +168,7 @@ sealed class TransferWindow : Form {
                 else if(first.Kind==1) Clipboard.SetText(TransferItem.Utf8.GetString(first.Data));
                 else using(var image=first.ToBitmap()) Clipboard.SetImage(image);
                 wire.Ack();
-                Finish("대상 창에서 Ctrl+V를 누르세요."+(paths.Count>0?"\n"+Path.GetDirectoryName(paths[0]):""),true);
+                Finish(null,true);
             });
         });
     }
@@ -165,14 +176,16 @@ sealed class TransferWindow : Form {
         if(finished) return;
         finished=true; TopMost=false; allow.Visible=false;
         if(notify!=null) notify(ok?(byte)5:failure,ok?(byte)100:(byte)0,0);
-        title.Text=ok?"전송 완료":"전송 중단";
-        detail.Text=text; cancel.Text="닫기"; bar.Value=ok?1000:0;
+        if(ok) { Close(); return; }
+        title.Text="전송 중단";
+        detail.Text=text; cancel.Text="닫기"; bar.Value=0;
         started=clock.ElapsedMilliseconds;
         wire.Stop();
+        if(!Visible) Show();
     }
     public static void Run(TransferChannel wire,bool send,bool client,string peer,string[] files,
         string mode=null,string value=null,Action<byte,byte,uint> progress=null) {
-        try { using(var form=new TransferWindow(wire,send,client,peer,files,mode,value,progress)) Application.Run(form); }
+        try { using(var form=new TransferWindow(wire,send,client,peer,files,mode,value,progress)) Application.Run(); }
         finally { wire.End(); }
     }
 }

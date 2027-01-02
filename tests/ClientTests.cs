@@ -186,6 +186,36 @@ static class ClientTests {
         Expect<OperationCanceledException>(()=>stopped.Read());
         Expect<OperationCanceledException>(()=>stopped.Ack());
     }
+    static void QuietClipboardSend() {
+        CheckPromptClose("mcp-clipboard-send","test");
+    }
+    static void FileSendClosesOnSuccess() {
+        string path=Path.GetTempFileName();
+        try {
+            File.WriteAllText(path,"test");
+            CheckPromptClose("mcp-file-send",path);
+        } finally { File.Delete(path); }
+    }
+    static void CheckPromptClose(string mode,string payload) {
+        // Use an explicit payload and a simulated receiver to leave the desktop clipboard intact.
+        byte result=0;
+        int packets=0;
+        TransferChannel wire=null;
+        wire=new TransferChannel(1, data=>{
+            if(data.Length==0) return;
+            if(++packets==1) wire.Push(BitConverter.GetBytes(0L));
+            else { wire.Push(new byte[]{1}); wire.Push(new byte[]{1}); wire.Stop(); }
+        });
+        var thread=new Thread(new ThreadStart(delegate {
+            TransferWindow.Run(wire,true,false,"test",new string[0],mode,payload,
+                (phase,percent,speed)=>result=phase);
+        }));
+        thread.IsBackground=true;
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Check(thread.Join(3000),mode+" remained open after completion");
+        Check(result==5 && packets==2 && wire.Closed,mode+" did not finish");
+    }
     static void TransferRoundTrip() {
         string root=Path.Combine(Path.GetTempPath(),"TinyRemoteTests-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -339,6 +369,8 @@ static class ClientTests {
             Test(ValidPackets);
             Test(TransferValidation);
             Test(TransferRoundTrip);
+            Test(QuietClipboardSend);
+            Test(FileSendClosesOnSuccess);
             Test(SignedTransfers);
             Test(MalformedPackets);
             Test(Settings);
